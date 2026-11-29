@@ -172,17 +172,19 @@ class _BaseLowVRAMOptimizer:
             v = torch.zeros_like(g)
         else:
             m = dequantize_blockwise_int8(st["m_q"], st["m_s"], p.shape, torch.float32)
-            v = dequantize_blockwise_int8(st["v_q"], st["v_s"], p.shape, torch.float32).abs()
+            v_sqrt = dequantize_blockwise_int8(st["v_q"], st["v_s"], p.shape, torch.float32)
+            v = v_sqrt.pow(2)
 
         m.mul_(beta1).add_(g, alpha=1.0 - beta1)
         v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
 
         st["m_q"], st["m_s"] = quantize_blockwise_int8(m, self.block_size)
-        st["v_q"], st["v_s"] = quantize_blockwise_int8(v, self.block_size)
+        # Store sqrt(v) instead of v so 8-bit linear quantization shares m's dynamic range (prevents v->0 underflow on sparse embeddings)
+        st["v_q"], st["v_s"] = quantize_blockwise_int8(v.clamp(min=0.0).sqrt(), self.block_size)
 
         m_hat = m / (1.0 - beta1**t)
         v_hat = v / (1.0 - beta2**t)
-        upd = m_hat / (v_hat.sqrt() + eps)
+        upd = (m_hat / (v_hat.sqrt() + eps)).clamp(-10.0, 10.0)
         self._apply_update_to_param(p, upd, eff_lr, self.weight_decay)
 
     def state_memory_bytes(self) -> int:

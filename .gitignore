@@ -16,3 +16,8 @@ __pycache__/
 *$py.class
 .kilo/
 .vscode/
+minotaur_exp/
+*.csv
+*log*
+.csv
+minotaur_exp/logs/

@@ -101,7 +101,7 @@ class ExperimentConfig:
     use_ema: bool = False
     ema_decay: float = 0.995
     lr: float = 3e-4
-    muon_lr: float = 0.02
+    muon_lr: float = 0.01
     weight_decay: float = 0.01
     grad_clip: float = 1.0
 

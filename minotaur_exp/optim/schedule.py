@@ -51,24 +51,29 @@ class WSDScheduler:
 class ModelEMA:
     """CPU-offloaded EMA-Shadow-Weights (0 MB GPU-VRAM-Overhead auf 4060 Ti!)."""
 
-    def __init__(self, model: nn.Module, decay: float = 0.995, offload_to_cpu: bool = True):
+    def __init__(self, model: nn.Module, decay: float = 0.995, offload_to_cpu: bool = True, update_every: int = 10):
         self.decay = decay
         self.offload_to_cpu = offload_to_cpu
+        self.update_every = max(1, int(update_every))
+        self._calls = 0
         self.shadow: dict[str, torch.Tensor] = {}
         for name, p in model.named_parameters():
             if p.requires_grad:
-                t = p.detach().clone()
+                t = p.detach().float().clone()
                 if offload_to_cpu:
                     t = t.cpu()
                 self.shadow[name] = t
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
-        d = self.decay
+        self._calls += 1
+        if self._calls % self.update_every != 0:
+            return
+        d = self.decay ** self.update_every
         for name, p in model.named_parameters():
             if name not in self.shadow:
                 continue
-            src = p.detach().cpu() if self.offload_to_cpu else p.detach()
+            src = p.detach().float().cpu() if self.offload_to_cpu else p.detach().float()
             self.shadow[name].mul_(d).add_(src, alpha=1.0 - d)
 
     @torch.no_grad()

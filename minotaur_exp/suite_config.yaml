@@ -51,7 +51,11 @@ logging:
   continue_on_error: true
 
 # Optional: Checkpoints aus früheren Runs wiederverwenden (z.B. "5a": "pfad/zu/2a/checkpoint.pt")
-checkpoint_overrides: {}
+checkpoint_overrides:
+  "5a": "minotaur_exp/logs/2026-11-28_13-46-59_exp_2a/2a/checkpoint.pt"
+  "5b": "minotaur_exp/logs/2026-11-28_13-46-59_exp_2a/2a/checkpoint.pt"
+  "6a": "minotaur_exp/logs/2026-11-28_22-50-32_exp_5a/5a/checkpoint.pt"
+  "6b": "minotaur_exp/logs/2026-11-29_00-20-59_exp_5b/5b/checkpoint.pt"
 
 # Optional: Einzelne Felder pro Experiment-ID überschreiben
 # Beispiel:
