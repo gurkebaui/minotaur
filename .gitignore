@@ -21,3 +21,4 @@ minotaur_exp/
 *log*
 .csv
 minotaur_exp/logs/
+*.jsonl
