@@ -468,6 +468,9 @@ class LOMOFusedHookController:
     def end_step(self) -> float:
         self.active = False
         self.optimizer.global_step += 1
+        for _, p in self.optimizer.named_params:
+            if p.grad is not None:
+                p.grad = None
         if self.last_grad_norm_sq is None:
             return 0.0
         return math.sqrt(float(self.last_grad_norm_sq.item()))

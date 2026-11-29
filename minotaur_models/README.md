@@ -37,3 +37,11 @@ Optional mit Warm-Start & Offline Top-16 Distillation:
 /home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/train.py \
   --model b --scale target_3b --hardware h100 --max-minutes 1440
 ```
+
+### Run 2 (Looped Reasoning: Loop-Upcycling aus Run 1 oder From Scratch)
+```bash
+# Verlustfreies Loop-Upcycling aus einem fertigen Modell-B- oder Modell-A-Checkpoint:
+/home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/train.py \
+  --model run2 --scale test_small --upcycle-from minotaur_models/runs/<run_dir>/checkpoint_final.pt \
+  --dataset fineweb_edu --max-minutes 30 --tag run2_upcycle_test
+```

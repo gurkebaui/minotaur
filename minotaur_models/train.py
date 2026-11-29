@@ -21,7 +21,7 @@ if _REPO_ROOT not in sys.path:
 
 import torch
 
-from minotaur_models.configs import ModelAConfig, ModelBConfig
+from minotaur_models.configs import ModelAConfig, ModelBConfig, Run2Config
 from minotaur_models.data import (
     HFTokenizerWrapper,
     OfflineTopKDistillCache,
@@ -30,6 +30,7 @@ from minotaur_models.data import (
 )
 from minotaur_models.model_a import MinotaurModelA
 from minotaur_models.model_b import MinotaurModelB
+from minotaur_models.run2 import MinotaurRun2
 from minotaur_models.optim import (
     ModelEMA,
     WSDScheduler,
@@ -47,14 +48,23 @@ def _make_run_dir(root: Path, model_tag: str, scale: str, user_tag: str) -> Path
 
 
 @torch.no_grad()
-def _evaluate(model, val_ds: PackedDataset, bytes_per_token: float, seq_len: int, batch_size: int, device: torch.device, max_batches: int = 32) -> tuple[float, float]:
+def _evaluate(
+    model,
+    val_ds: PackedDataset,
+    bytes_per_token: float,
+    seq_len: int,
+    batch_size: int,
+    device: torch.device,
+    max_batches: int = 32,
+    num_loops: int | None = None,
+) -> tuple[float, float]:
     model.eval()
     rng = random.Random(2026)
     losses = []
     for _ in range(max_batches):
         x, y, d, _ = val_ds.sample_batch(batch_size, seq_len, rng, device)
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-            h = model(x, doc_ids=d)
+            h = model(x, doc_ids=d, num_loops=num_loops) if isinstance(model, MinotaurRun2) else model(x, doc_ids=d)
             loss, _ = model.compute_loss(h, y)
         losses.append(float(loss.item()))
     model.train()
@@ -63,8 +73,8 @@ def _evaluate(model, val_ds: PackedDataset, bytes_per_token: float, seq_len: int
 
 
 def main() -> int: # holy flagging, why do ai models love this so much? i like my configs more tbh
-    p = argparse.ArgumentParser(description="Minotaur Modell A / Modell B Trainer")
-    p.add_argument("--model", choices=["a", "b"], required=True, help="a = Modell A (External Allowed), b = Modell B (100%% From Scratch)")
+    p = argparse.ArgumentParser(description="Minotaur Modell A / Modell B / Run 2 Trainer")
+    p.add_argument("--model", choices=["a", "b", "run2"], required=True, help="a = Modell A, b = Modell B (100%% From Scratch), run2 = Looped Reasoning")
     p.add_argument("--scale", choices=["test_small", "mid_500m", "target_3b"], default="test_small")
     p.add_argument("--hardware", choices=["rtx4060ti", "h100"], default="rtx4060ti")
     p.add_argument("--dataset", choices=["fineweb_edu", "tinystories", "synthetic"], default="fineweb_edu")
@@ -85,6 +95,13 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     p.add_argument("--tokenizer", type=str, default=None, help="HF Tokenizer-Name (Default: gpt2, bzw. Teacher bei Modell A)")
     p.add_argument("--schedule-by", choices=["auto", "steps", "time"], default="auto", help="WSD/Growth Progress-Basis")
     p.add_argument("--no-self-growth", action="store_true", help="Nur Modell B: Stage-1-Wachstum überspringen")
+    p.add_argument("--upcycle-from", type=str, default=None, help="Nur Run 2: Pfad zu Run-1-Checkpoint für Loop-Upcycling")
+    p.add_argument("--min-loops", type=int, default=1, help="Nur Run 2: Minimale Loop-Tiefe R")
+    p.add_argument("--max-loops", type=int, default=4, help="Nur Run 2: Maximale Loop-Tiefe R")
+    p.add_argument("--tbptt-k", type=int, default=1, help="Nur Run 2: Truncated-BPTT-Tiefe k")
+    p.add_argument("--mor-capacity", type=float, default=0.35, help="Nur Run 2: MoR aktive Token-Quote ab Loop 2")
+    p.add_argument("--no-mor", action="store_true", help="Nur Run 2: Mixture-of-Recursions deaktivieren")
+    p.add_argument("--no-yoco-conv", action="store_true", help="Nur Run 2: Modul E4 YOCO-Conv deaktivieren")
     p.add_argument("--resume", type=str, default=None, help="Pfad zu checkpoint_latest.pt zum Fortsetzen")
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--save-every", type=int, default=500)
@@ -105,7 +122,7 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         cfg.distill_batch_size = max(1, int(args.distill_batch_size))
         cfg.distill_load_in_4bit = not args.distill_no_4bit
         cfg.tokenizer_name = args.tokenizer or args.distill_teacher or "gpt2"
-    else:
+    elif args.model == "b":
         if args.warm_start or args.warm_start_hf or args.distill_teacher:
             raise ValueError("Modell B ist strikt 100% From Scratch — keine externen Checkpoints oder Teacher erlaubt!")
         cfg = ModelBConfig()
@@ -114,6 +131,47 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         cfg.tokenizer_name = args.tokenizer or "gpt2"
         if args.no_self_growth:
             cfg.use_self_growth = False
+    else:
+        cfg = Run2Config()
+        cfg.apply_scale(args.scale)
+        cfg.apply_hardware(args.hardware)
+        cfg.upcycle_from = args.upcycle_from
+        cfg.min_loops = max(1, int(args.min_loops))
+        cfg.max_loops = max(cfg.min_loops, int(args.max_loops))
+        cfg.tbptt_k = max(1, int(args.tbptt_k))
+        cfg.mor_capacity = max(0.05, min(1.0, float(args.mor_capacity)))
+        cfg.use_mor = not args.no_mor
+        cfg.use_yoco_conv_core = not args.no_yoco_conv
+        if cfg.upcycle_from:
+            up_meta = torch.load(cfg.upcycle_from, map_location="cpu", weights_only=False).get("config", {})
+            for fld in (
+                "tokenizer_name",
+                "vocab_size",
+                "d_model",
+                "n_layers",
+                "n_heads",
+                "n_kv_heads",
+                "mlp_dim",
+                "cola_rank_ratio",
+                "cola_rank_override",
+                "mla_kv_lora_rank",
+                "swa_window",
+                "use_mup",
+                "ultramem_layers",
+                "ultramem_num_tables",
+                "ultramem_keys_sqrt",
+                "ultramem_val_dim",
+            ):
+                if fld in up_meta:
+                    setattr(cfg, fld, up_meta[fld])
+            if cfg.n_layers == 16:
+                cfg.prelude_layers, cfg.core_layers, cfg.coda_layers = 4, 8, 4
+            elif cfg.n_layers == 20:
+                cfg.prelude_layers, cfg.core_layers, cfg.coda_layers = 4, 12, 4
+            elif cfg.n_layers == 28:
+                cfg.prelude_layers, cfg.core_layers, cfg.coda_layers = 8, 12, 8
+        if args.tokenizer:
+            cfg.tokenizer_name = args.tokenizer
 
     if args.batch_size is not None:
         cfg.batch_size = args.batch_size
@@ -180,6 +238,9 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
             if isinstance(cfg, ModelAConfig):
                 raw_model = MinotaurModelA(cfg)
                 active_cfg = cfg
+            elif isinstance(cfg, Run2Config):
+                raw_model = MinotaurRun2(cfg)
+                active_cfg = cfg
             else:
                 if is_growth and not resumed_grew:
                     raw_model, active_cfg = MinotaurModelB.build_stage1(cfg)
@@ -193,6 +254,9 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     if resume_payload is not None:
         raw_model.load_state_dict(resume_payload["model_state"])
         log(f"[Resume] Modell-Gewichte geladen aus '{args.resume}' (step={resume_payload.get('step', 0)}, grew={resumed_grew})")
+    elif isinstance(cfg, Run2Config) and cfg.upcycle_from:
+        up = raw_model.upcycle_from_run1(cfg.upcycle_from)
+        log(f"[Run2] Verlustfreies Loop-Upcycling aus '{cfg.upcycle_from}': {up}")
     elif isinstance(cfg, ModelAConfig):
         if cfg.warm_start_path:
             ws = raw_model.warm_start_from_checkpoint(cfg.warm_start_path, mode=cfg.warm_start_mode)
@@ -278,6 +342,11 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
 
         t0 = time.perf_counter()
         loss_val = 0.0
+        cur_loops = None
+        if isinstance(raw_model, MinotaurRun2):
+            hi_loops = min(cfg.max_loops, 2) if progress < cfg.loop_warmup_frac else cfg.max_loops
+            cur_loops = rng.randint(cfg.min_loops, max(cfg.min_loops, hi_loops))
+
         for _ in range(active_cfg.grad_accum_steps):
             if distill_cache is not None:
                 use_distill = args.distill_only_cached or (rng.random() < cfg.distill_mix_prob)
@@ -293,7 +362,10 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
                 x, y, d, _ = train_ds.sample_batch(active_cfg.batch_size, cur_seq, rng, device, max_chunk_idx=None)
                 d_ids, d_lps = None, None
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                h = exec_model(x, doc_ids=d if active_cfg.use_doc_masking else None)
+                if isinstance(raw_model, MinotaurRun2):
+                    h = exec_model(x, doc_ids=d if active_cfg.use_doc_masking else None, num_loops=cur_loops, tbptt_k=cfg.tbptt_k)
+                else:
+                    h = exec_model(x, doc_ids=d if active_cfg.use_doc_masking else None)
                 if isinstance(raw_model, MinotaurModelA):
                     loss, _ = raw_model.compute_loss(h, y, distill_ids=d_ids, distill_logprobs=d_lps)
                 else:
@@ -348,6 +420,12 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     if ema is not None:
         ema.apply_to(raw_model)
         val_loss, val_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=32)
+    if isinstance(raw_model, MinotaurRun2):
+        tts = {}
+        for r_eval in (1, 2, 4):
+            _, r_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=16, num_loops=r_eval)
+            tts[f"R={r_eval}"] = round(r_bpb, 4)
+        log(f"[Run2 TTS] {tts}")
     peak_mb = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0) if device.type == "cuda" else 0.0
     torch.save({"config": active_cfg.to_dict(), "model_state": raw_model.state_dict(), "step": step, "val_bpb": val_bpb, "val_bpb_raw": val_bpb_raw}, run_dir / "checkpoint_final.pt")
 

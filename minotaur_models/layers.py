@@ -527,6 +527,7 @@ class MinotaurBlock(nn.Module):
         max_seqlen: int | None = None,
         attn_mask: torch.Tensor | None = None,
         flex_block_mask=None,
+        run_ultramem: bool = True,
     ) -> torch.Tensor:
         if self.mixer_type == "conv":
             m_out = self.mixer(self.ln1(x), doc_ids=doc_ids)
@@ -543,7 +544,7 @@ class MinotaurBlock(nn.Module):
         h = x + m_out
         h_n = self.ln2(h)
         ffn_out = self.mlp(h_n)
-        if self.ultramem is not None:
+        if self.ultramem is not None and run_ultramem:
             ffn_out = ffn_out + self.ultramem(h_n)
         return h + ffn_out
 
@@ -556,10 +557,11 @@ class MinotaurBlock(nn.Module):
         max_seqlen: int | None = None,
         attn_mask: torch.Tensor | None = None,
         flex_block_mask=None,
+        run_ultramem: bool = True,
     ) -> torch.Tensor:
         if self.training and self.use_selective_ckpt and torch.is_grad_enabled():
-            return ckpt_fn(self._forward_impl, x, doc_ids, position_ids, cu_seqlens, max_seqlen, attn_mask, flex_block_mask, use_reentrant=False)
-        return self._forward_impl(x, doc_ids, position_ids, cu_seqlens, max_seqlen, attn_mask, flex_block_mask)
+            return ckpt_fn(self._forward_impl, x, doc_ids, position_ids, cu_seqlens, max_seqlen, attn_mask, flex_block_mask, run_ultramem, use_reentrant=False)
+        return self._forward_impl(x, doc_ids, position_ids, cu_seqlens, max_seqlen, attn_mask, flex_block_mask, run_ultramem)
 
 
 def _choose_mixer(layer_idx: int, cfg: BaseMinotaurConfig) -> str:

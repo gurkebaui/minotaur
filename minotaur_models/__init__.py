@@ -9,6 +9,7 @@ from minotaur_models.configs import (
 )
 from minotaur_models.model_a import MinotaurModelA
 from minotaur_models.model_b import MinotaurModelB
+from minotaur_models.run2 import MinotaurRun2
 from minotaur_models.optim import (
     LOMOFusedHookController,
     ModelEMA,
@@ -25,6 +26,7 @@ __all__ = [
     "Run2Config",
     "MinotaurModelA",
     "MinotaurModelB",
+    "MinotaurRun2",
     "Muon8BitOptimizer",
     "LOMOFusedHookController",
     "WSDScheduler",
