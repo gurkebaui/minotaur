@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as ckpt_fn
 
 from minotaur_models.configs import BaseMinotaurConfig
+from minotaur_models.kernels import masked_depthwise_conv1d
 
 try:
     from liger_kernel.transformers import LigerRMSNorm as _LigerRMSNorm  # type: ignore
@@ -19,8 +20,94 @@ except Exception:
 
 try:
     from flash_attn import flash_attn_func as _flash_attn_func  # type: ignore
+    from flash_attn import flash_attn_varlen_func as _flash_attn_varlen_func  # type: ignore
 except Exception:
     _flash_attn_func = None
+    _flash_attn_varlen_func = None
+
+try:
+    from torch.nn.attention.flex_attention import create_block_mask as _create_block_mask
+    from torch.nn.attention.flex_attention import flex_attention as _flex_attention
+except Exception:
+    _create_block_mask = None
+    _flex_attention = None
+
+_COMPILED_FLEX_ATTN = None
+
+
+def _get_flex_attention():
+    global _COMPILED_FLEX_ATTN
+    if _COMPILED_FLEX_ATTN is None and _flex_attention is not None:
+        _COMPILED_FLEX_ATTN = torch.compile(_flex_attention)
+    return _COMPILED_FLEX_ATTN
+
+
+@torch.compiler.disable
+def _build_flex_block_mask(
+    doc_ids: torch.Tensor | None,
+    B: int,
+    T: int,
+    window_size: int | None,
+    device: torch.device,
+):
+    if _create_block_mask is None:
+        return None
+    if doc_ids is not None:
+        def mask_mod(b, h, q_idx, kv_idx):
+            c = q_idx >= kv_idx
+            sd = doc_ids[b, q_idx] == doc_ids[b, kv_idx]
+            if window_size is not None:
+                return c & sd & ((q_idx - kv_idx) < window_size)
+            return c & sd
+
+        return _create_block_mask(mask_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=device)
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        c = q_idx >= kv_idx
+        if window_size is not None:
+            return c & ((q_idx - kv_idx) < window_size)
+        return c
+
+    return _create_block_mask(mask_mod, B=None, H=None, Q_LEN=T, KV_LEN=T, device=device)
+
+
+def _build_position_ids(doc_ids: torch.Tensor) -> torch.Tensor:
+    """Setzt RoPE-Positionen pro gepacktem Dokument auf 0 zurück (ohne CPU-Sync)."""
+    B, T = doc_ids.shape
+    pos = torch.arange(T, device=doc_ids.device, dtype=torch.long).unsqueeze(0).expand(B, T)
+    is_start = torch.zeros((B, T), device=doc_ids.device, dtype=torch.bool)
+    is_start[:, 0] = True
+    if T > 1:
+        is_start[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+    start_pos = torch.where(is_start, pos, torch.zeros_like(pos))
+    doc_start, _ = torch.cummax(start_pos, dim=1)
+    return pos - doc_start
+
+
+def _build_cu_seqlens(doc_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Erzeugt cu_seqlens (int32) und max_seqlen für FlashAttention varlen aus gepackten doc_ids."""
+    B, T = doc_ids.shape
+    is_start = torch.zeros((B, T), device=doc_ids.device, dtype=torch.bool)
+    is_start[:, 0] = True
+    if T > 1:
+        is_start[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).squeeze(-1).to(torch.int32)
+    total = torch.tensor([B * T], device=doc_ids.device, dtype=torch.int32)
+    cu_seqlens = torch.cat([starts, total], dim=0)
+    return cu_seqlens, int(T)
+
+
+def _build_sdpa_mask(T: int, doc_ids: torch.Tensor | None, window_size: int | None, device: torch.device) -> torch.Tensor:
+    """Erzeugt eine kausale (optional SWA + doc_ids) Bool-Maske für SDPA-Fallback."""
+    pos = torch.arange(T, device=device)
+    causal = pos.unsqueeze(0) <= pos.unsqueeze(1)
+    if window_size is not None:
+        causal = causal & ((pos.unsqueeze(1) - pos.unsqueeze(0)) < window_size)
+    mask = causal.unsqueeze(0).unsqueeze(0)
+    if doc_ids is not None:
+        same_doc = doc_ids.unsqueeze(-1) == doc_ids.unsqueeze(-2)
+        mask = mask & same_doc.unsqueeze(1)
+    return mask
 
 
 def _round_up_16(x: int) -> int:
@@ -63,10 +150,23 @@ class RotaryEmbedding(nn.Module): # advanced RoPE cause lfm showed how to do it 
         self.register_buffer("cos_cached", emb.cos(), persistent=False)
         self.register_buffer("sin_cached", emb.sin(), persistent=False)
 
-    def apply(self, x: torch.Tensor, offset: int = 0) -> torch.Tensor:
+    def apply(self, x: torch.Tensor, offset: int = 0, position_ids: torch.Tensor | None = None) -> torch.Tensor:
         d = self.rot_dim
         t = x.shape[-2]
-        if offset + t > self.cos_cached.shape[0]:
+        if position_ids is not None:
+            max_p = int(position_ids.shape[-1])
+            if max_p > self.cos_cached.shape[0]:
+                pos = torch.arange(max_p, device=x.device, dtype=torch.float32)
+                freqs = torch.outer(pos, self.inv_freq.to(x.device))
+                emb = torch.cat((freqs, freqs), dim=-1)
+                cos_tbl = emb.cos().to(x.dtype)
+                sin_tbl = emb.sin().to(x.dtype)
+            else:
+                cos_tbl = self.cos_cached.to(device=x.device, dtype=x.dtype)
+                sin_tbl = self.sin_cached.to(device=x.device, dtype=x.dtype)
+            cos = cos_tbl[position_ids].unsqueeze(1)
+            sin = sin_tbl[position_ids].unsqueeze(1)
+        elif offset + t > self.cos_cached.shape[0]:
             pos = torch.arange(offset, offset + t, device=x.device, dtype=torch.float32)
             freqs = torch.outer(pos, self.inv_freq.to(x.device))
             emb = torch.cat((freqs, freqs), dim=-1)
@@ -85,11 +185,11 @@ class RotaryEmbedding(nn.Module): # advanced RoPE cause lfm showed how to do it 
 
 class CoLALinear(nn.Module): # now this is cool, we basically using LoRA but cause i am cheap, i am not fine tuning i am pre training using LoRA (kinda)
 
-    def __init__(self, in_features: int, out_features: int, rank: int):
+    def __init__(self, in_features: int, out_features: int, rank: int, round_rank: bool = True):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
-        self.rank = _round_up_16(rank)
+        self.rank = _round_up_16(rank) if round_rank else max(8, int(rank))
         self.down = nn.Linear(in_features, self.rank, bias=False)
         self.up = nn.Linear(self.rank, out_features, bias=False)
 
@@ -99,14 +199,23 @@ class CoLALinear(nn.Module): # now this is cool, we basically using LoRA but cau
 
 class ReLU2MLP(nn.Module):  # relu^2 is cool (i think)
 
-    def __init__(self, d_model: int, mlp_dim: int, activation: str = "relu2", use_cola: bool = True, cola_rank_ratio: float = 0.25):
+    def __init__(
+        self,
+        d_model: int,
+        mlp_dim: int,
+        activation: str = "relu2",
+        use_cola: bool = True,
+        cola_rank_ratio: float = 0.25,
+        cola_rank_override: int | None = None,
+    ):
         super().__init__()
         self.activation = activation
         self.use_cola = use_cola
         if use_cola: # only if we cola
-            rank = _round_up_16(int(d_model * cola_rank_ratio))
-            self.w_in = CoLALinear(d_model, mlp_dim // 2, rank=rank)
-            self.w_out = CoLALinear(mlp_dim // 2, d_model, rank=rank)
+            rank = cola_rank_override if cola_rank_override is not None else _round_up_16(int(d_model * cola_rank_ratio))
+            rr = cola_rank_override is None
+            self.w_in = CoLALinear(d_model, mlp_dim // 2, rank=rank, round_rank=rr)
+            self.w_out = CoLALinear(mlp_dim // 2, d_model, rank=rank, round_rank=rr)
             self.w_gate = None
         elif activation == "swiglu": # swiglu
             self.w_in = nn.Linear(d_model, mlp_dim, bias=False)
@@ -138,19 +247,12 @@ class DoubleGatedShortConv(nn.Module):  # straight from lfm, great and i like it
         self.out_proj = mk_lin(d_model, d_model)
 
     def forward(self, x: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
-        _, _, D = x.shape
         b_gate, c_gate, x_v = self.in_proj(x).chunk(3, dim=-1)
         u = (torch.sigmoid(b_gate) * x_v).transpose(1, 2)
-        u_pad = F.pad(u, (self.kernel_size - 1, 0))
         if doc_ids is not None:
-            # Verzweigungslose EoS-Maskierung (kein CUDA-CPU-Sync unter torch.compile) # this is gemini magic ngl
-            u_win = u_pad.unfold(dimension=-1, size=self.kernel_size, step=1)
-            doc_pad = F.pad(doc_ids, (self.kernel_size - 1, 0), value=-1)
-            doc_win = doc_pad.unfold(dimension=-1, size=self.kernel_size, step=1)
-            valid = (doc_win == doc_ids.unsqueeze(-1)).unsqueeze(1).to(u_win.dtype)
-            w = self.dw_conv.weight.view(1, D, 1, self.kernel_size).to(u_win.dtype)
-            y = (u_win * valid * w).sum(dim=-1) + self.dw_conv.bias.view(1, D, 1).to(u_win.dtype)
+            y = masked_depthwise_conv1d(u, self.dw_conv.weight, self.dw_conv.bias, doc_ids)
         else:
+            u_pad = F.pad(u, (self.kernel_size - 1, 0))
             y = self.dw_conv(u_pad)
         y = y.transpose(1, 2) * torch.sigmoid(c_gate)
         return self.out_proj(y)
@@ -172,6 +274,8 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
         mla_kv_lora_rank: int = 192,
         window_size: int | None = None,
         use_flash_attn: bool = True,
+        use_mup: bool = True,
+        mup_base_head_dim: int = 64,
         linear_factory: Callable[[int, int], nn.Module] | None = None,
     ):
         super().__init__()
@@ -184,6 +288,7 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
         self.use_mla = use_mla
         self.window_size = window_size
         self.use_flash_attn = use_flash_attn
+        self.attn_scale = (math.sqrt(mup_base_head_dim) / float(self.head_dim)) if use_mup else (1.0 / math.sqrt(self.head_dim))
 
         mk_lin = linear_factory or (lambda i, o: nn.Linear(i, o, bias=False))
         self.q_proj = mk_lin(d_model, n_heads * self.head_dim)
@@ -206,7 +311,16 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
 
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len, base=rope_base, partial_frac=partial_rope_frac)
 
-    def forward(self, x: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        doc_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
+        attn_mask: torch.Tensor | None = None,
+        flex_block_mask=None,
+    ) -> torch.Tensor:
         B, T, _ = x.shape
         q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         if self.use_mla:
@@ -221,37 +335,59 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
             q = self.q_norm(q)
             k = self.k_norm(k)
 
-        q = self.rope.apply(q)
-        k = self.rope.apply(k)
+        q = self.rope.apply(q, position_ids=position_ids)
+        k = self.rope.apply(k, position_ids=position_ids)
 
-        if self.n_kv_heads != self.n_heads:
-            rep = self.n_heads // self.n_kv_heads
-            k = k.repeat_interleave(rep, dim=1)
-            v = v.repeat_interleave(rep, dim=1)
+        use_fa = self.use_flash_attn and x.is_cuda and q.dtype in (torch.float16, torch.bfloat16)
+        win = (self.window_size - 1, 0) if self.window_size is not None else (-1, -1)
 
-        if (
-            self.use_flash_attn
-            and _flash_attn_func is not None
-            and doc_ids is None
-            and x.is_cuda
-            and q.dtype in (torch.float16, torch.bfloat16)
-        ):
-            win = (self.window_size - 1, 0) if self.window_size is not None else (-1, -1)
-            attn_out = _flash_attn_func(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True, window_size=win)
+        if use_fa and doc_ids is not None and _flash_attn_varlen_func is not None:
+            if cu_seqlens is None or max_seqlen is None:
+                cu_seqlens, max_seqlen = _build_cu_seqlens(doc_ids)
+            q_fa = q.transpose(1, 2).reshape(B * T, self.n_heads, self.head_dim)
+            k_fa = k.transpose(1, 2).reshape(B * T, self.n_kv_heads, self.head_dim)
+            v_fa = v.transpose(1, 2).reshape(B * T, self.n_kv_heads, self.head_dim)
+            attn_out = _flash_attn_varlen_func(
+                q_fa,
+                k_fa,
+                v_fa,
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_k=cu_seqlens,
+                max_seqlen_q=max_seqlen,
+                max_seqlen_k=max_seqlen,
+                softmax_scale=self.attn_scale,
+                causal=True,
+                window_size=win,
+            ).view(B, T, self.n_heads, self.head_dim)
+        elif use_fa and doc_ids is None and _flash_attn_func is not None:
+            attn_out = _flash_attn_func(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                softmax_scale=self.attn_scale,
+                causal=True,
+                window_size=win,
+            )
+        elif flex_block_mask is not None and _flex_attention is not None and x.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+            fa_fn = _get_flex_attention()
+            attn_out = fa_fn(
+                q,
+                k,
+                v,
+                block_mask=flex_block_mask,
+                scale=self.attn_scale,
+                enable_gqa=(self.n_kv_heads != self.n_heads),
+            ).transpose(1, 2)
         else:
-            attn_mask = None
-            is_causal = True
-            if self.window_size is not None or doc_ids is not None:
-                pos = torch.arange(T, device=x.device)
-                causal = pos.unsqueeze(0) <= pos.unsqueeze(1)
-                if self.window_size is not None:
-                    causal = causal & ((pos.unsqueeze(1) - pos.unsqueeze(0)) < self.window_size)
-                attn_mask = causal.unsqueeze(0).unsqueeze(0)
-                if doc_ids is not None:
-                    same_doc = doc_ids.unsqueeze(-1) == doc_ids.unsqueeze(-2)
-                    attn_mask = attn_mask & same_doc.unsqueeze(1)
-                is_causal = False
-            attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
+            if self.n_kv_heads != self.n_heads:
+                rep = self.n_heads // self.n_kv_heads
+                k = k.repeat_interleave(rep, dim=1)
+                v = v.repeat_interleave(rep, dim=1)
+            if doc_ids is None and self.window_size is None:
+                attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=None, is_causal=True, scale=self.attn_scale)
+            else:
+                mask = attn_mask if attn_mask is not None else _build_sdpa_mask(T, doc_ids, self.window_size, x.device)
+                attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False, scale=self.attn_scale)
             attn_out = attn_out.transpose(1, 2)
 
         if self.use_head_gating:
@@ -259,6 +395,12 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
             attn_out = attn_out * g
 
         return self.out_proj(attn_out.reshape(B, T, self.n_heads * self.head_dim))
+
+
+@torch.compiler.disable
+def _sparse_embedding(indices: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Eager Sparse-Embedding-Lookup außerhalb von Inductor (verhindert SparseTensorImpl-InductorError)."""
+    return F.embedding(indices, weight, sparse=True)
 
 
 class UltraMemV2Layer(nn.Module): #this is gemini implimentign MoME, i got no clue how it exactly works but gemini does so it is fine
@@ -282,9 +424,9 @@ class UltraMemV2Layer(nn.Module): #this is gemini implimentign MoME, i got no cl
         self.key_dim = max(32, min(128, d_model // 4))
 
         self.q_proj = nn.Linear(d_model, num_tables * 2 * self.key_dim, bias=False)
-        self.keys1 = nn.Parameter(torch.randn(num_tables, keys_sqrt, self.key_dim) * 0.02)
-        self.keys2 = nn.Parameter(torch.randn(num_tables, keys_sqrt, self.key_dim) * 0.02)
-        self.values = nn.Parameter(torch.randn(self.total_slots, val_dim) * 0.02)
+        self.keys1 = nn.Parameter(torch.empty(num_tables, keys_sqrt, self.key_dim).normal_(0.0, 0.02))
+        self.keys2 = nn.Parameter(torch.empty(num_tables, keys_sqrt, self.key_dim).normal_(0.0, 0.02))
+        self.values = nn.Parameter(torch.empty(self.total_slots, val_dim).normal_(0.0, 0.02))
         self.out_proj = nn.Linear(val_dim, d_model, bias=False)
         if zero_init_out:
             nn.init.zeros_(self.out_proj.weight)
@@ -310,7 +452,7 @@ class UltraMemV2Layer(nn.Module): #this is gemini implimentign MoME, i got no cl
             top_s, top_pos = torch.topk(grid_s, k=k_final, dim=-1)
             top_i = torch.gather(grid_i, 1, top_pos) + (t_idx * self.keys_sqrt * self.keys_sqrt)
             weights = F.softmax(top_s.float(), dim=-1).to(x.dtype)
-            vals = F.embedding(top_i, self.values)
+            vals = _sparse_embedding(top_i, self.values)
             out_acc = out_acc + (weights.unsqueeze(-1) * vals).sum(dim=1)
 
         out_acc = out_acc / float(self.num_tables)
@@ -329,8 +471,9 @@ class MinotaurBlock(nn.Module):
 
         lin_factory = None
         if cfg.use_cola:
-            rank = _round_up_16(int(cfg.d_model * cfg.cola_rank_ratio))
-            lin_factory = lambda i, o, r=rank: CoLALinear(i, o, rank=r)
+            rank = cfg.cola_rank_override if cfg.cola_rank_override is not None else _round_up_16(int(cfg.d_model * cfg.cola_rank_ratio))
+            rr = cfg.cola_rank_override is None
+            lin_factory = lambda i, o, r=rank, rnd=rr: CoLALinear(i, o, rank=r, round_rank=rnd)
 
         if mixer_type == "conv":
             self.mixer = DoubleGatedShortConv(cfg.d_model, cfg.conv_kernel_size, linear_factory=lin_factory)
@@ -349,10 +492,19 @@ class MinotaurBlock(nn.Module):
                 mla_kv_lora_rank=cfg.mla_kv_lora_rank,
                 window_size=win,
                 use_flash_attn=cfg.hardware.use_flash_attn,
+                use_mup=cfg.use_mup,
+                mup_base_head_dim=cfg.mup_base_head_dim,
                 linear_factory=lin_factory,
             )
 
-        self.mlp = ReLU2MLP(cfg.d_model, cfg.mlp_dim, cfg.activation, cfg.use_cola, cfg.cola_rank_ratio)
+        self.mlp = ReLU2MLP(
+            cfg.d_model,
+            cfg.mlp_dim,
+            cfg.activation,
+            cfg.use_cola,
+            cfg.cola_rank_ratio,
+            cola_rank_override=cfg.cola_rank_override,
+        )
         self.ultramem = (
             UltraMemV2Layer(
                 d_model=cfg.d_model,
@@ -366,18 +518,48 @@ class MinotaurBlock(nn.Module):
             else None
         )
 
-    def _forward_impl(self, x: torch.Tensor, doc_ids: torch.Tensor | None) -> torch.Tensor:
-        h = x + self.mixer(self.ln1(x), doc_ids=doc_ids)
+    def _forward_impl(
+        self,
+        x: torch.Tensor,
+        doc_ids: torch.Tensor | None,
+        position_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
+        attn_mask: torch.Tensor | None = None,
+        flex_block_mask=None,
+    ) -> torch.Tensor:
+        if self.mixer_type == "conv":
+            m_out = self.mixer(self.ln1(x), doc_ids=doc_ids)
+        else:
+            m_out = self.mixer(
+                self.ln1(x),
+                doc_ids=doc_ids,
+                position_ids=position_ids,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                attn_mask=attn_mask,
+                flex_block_mask=flex_block_mask,
+            )
+        h = x + m_out
         h_n = self.ln2(h)
         ffn_out = self.mlp(h_n)
         if self.ultramem is not None:
             ffn_out = ffn_out + self.ultramem(h_n)
         return h + ffn_out
 
-    def forward(self, x: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        doc_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
+        attn_mask: torch.Tensor | None = None,
+        flex_block_mask=None,
+    ) -> torch.Tensor:
         if self.training and self.use_selective_ckpt and torch.is_grad_enabled():
-            return ckpt_fn(self._forward_impl, x, doc_ids, use_reentrant=False)
-        return self._forward_impl(x, doc_ids)
+            return ckpt_fn(self._forward_impl, x, doc_ids, position_ids, cu_seqlens, max_seqlen, attn_mask, flex_block_mask, use_reentrant=False)
+        return self._forward_impl(x, doc_ids, position_ids, cu_seqlens, max_seqlen, attn_mask, flex_block_mask)
 
 
 def _choose_mixer(layer_idx: int, cfg: BaseMinotaurConfig) -> str:
@@ -437,9 +619,64 @@ class MinotaurBackbone(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
         h = self.tok_emb(input_ids)
+        B, T = input_ids.shape
+        position_ids = _build_position_ids(doc_ids) if doc_ids is not None else None
+        cu_seqlens, max_seqlen = None, None
+        global_mask, swa_mask = None, None
+        flex_global, flex_swa = None, None
+
+        use_fa_varlen = (
+            self.cfg.hardware.use_flash_attn
+            and _flash_attn_varlen_func is not None
+            and doc_ids is not None
+            and input_ids.is_cuda
+            and h.dtype in (torch.float16, torch.bfloat16)
+        )
+        use_fa_std = (
+            self.cfg.hardware.use_flash_attn
+            and _flash_attn_func is not None
+            and doc_ids is None
+            and input_ids.is_cuda
+            and h.dtype in (torch.float16, torch.bfloat16)
+        )
+        has_swa = any(blk.mixer_type == "swa" for blk in self.layers)
+
+        if use_fa_varlen:
+            cu_seqlens, max_seqlen = _build_cu_seqlens(doc_ids)
+        elif not use_fa_std:
+            if (
+                _flex_attention is not None
+                and input_ids.is_cuda
+                and h.dtype in (torch.float16, torch.bfloat16)
+                and T >= 128
+                and (doc_ids is not None or has_swa)
+            ):
+                if doc_ids is not None:
+                    flex_global = _build_flex_block_mask(doc_ids, B, T, None, input_ids.device)
+                if has_swa:
+                    flex_swa = _build_flex_block_mask(doc_ids, B, T, self.cfg.swa_window, input_ids.device)
+            else:
+                if doc_ids is not None:
+                    global_mask = _build_sdpa_mask(T, doc_ids, None, input_ids.device)
+                if has_swa:
+                    swa_mask = _build_sdpa_mask(T, doc_ids, self.cfg.swa_window, input_ids.device)
+
         for blk in self.layers:
-            h = blk(h, doc_ids=doc_ids)
-        return self.ln_f(h)
+            blk_mask = swa_mask if blk.mixer_type == "swa" else global_mask
+            blk_flex = flex_swa if blk.mixer_type == "swa" else flex_global
+            h = blk(
+                h,
+                doc_ids=doc_ids,
+                position_ids=position_ids,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                attn_mask=blk_mask,
+                flex_block_mask=blk_flex,
+            )
+        h = self.ln_f(h)
+        if self.cfg.use_mup:
+            h = h * (float(self.cfg.mup_base_width) / float(self.cfg.d_model))
+        return h
 
     def parameter_summary(self) -> dict[str, int]:
         total = sum(p.numel() for p in self.parameters())

@@ -59,6 +59,7 @@ class BaseMinotaurConfig:
     rms_norm_eps: float = 1e-6
     use_mup: bool = True
     mup_base_width: int = 256
+    mup_base_head_dim: int = 64
 
     # Validierte Backbone-Features (Exp 0b + 2a)
     use_qk_norm: bool = True
@@ -66,6 +67,7 @@ class BaseMinotaurConfig:
     use_doc_masking: bool = True
     use_cola: bool = True
     cola_rank_ratio: float = 0.25
+    cola_rank_override: int | None = None
     use_lfm3_hybrid: bool = True
     conv_kernel_size: int = 7
     swa_window: int = 256
@@ -73,13 +75,13 @@ class BaseMinotaurConfig:
     use_mla: bool = True
     mla_kv_lora_rank: int = 192
 
-    # UltraMemV2 (1:4 Verhältnis zum CoLA-Backbone, Exp 3a)
+    # UltraMemV2 (1:4 Verhältnis zum CoLA-Backbone, nach Global-Attention in mittleren Layern)
     use_ultramem: bool = True
     ultramem_keys_sqrt: int = 512
-    ultramem_num_tables: int = 2
+    ultramem_num_tables: int = 1
     ultramem_top_k: int = 16
     ultramem_val_dim: int = 512
-    ultramem_layers: list[int] = field(default_factory=lambda: [1])
+    ultramem_layers: list[int] = field(default_factory=lambda: [5, 11])
 
     # Optimizer & Schedule (Exp 1a-Fix: 8-bit Muon + sqrt(v) AdamW + FP32-CPU-EMA)
     optimizer_type: str = "muon_8bit"  # "muon_8bit" | "adamw"
@@ -95,6 +97,7 @@ class BaseMinotaurConfig:
     ema_update_every: int = 10
 
     # Training & Hardware
+    tokenizer_name: str = "gpt2"
     scale: str = "test_small"
     seq_len: int = 1024
     batch_size: int = 4
@@ -129,10 +132,10 @@ class BaseMinotaurConfig:
             self.batch_size = 4
             self.grad_accum_steps = 1
             self.ultramem_keys_sqrt = 512
-            self.ultramem_num_tables = 2
+            self.ultramem_num_tables = 1
             self.ultramem_top_k = 16
             self.ultramem_val_dim = 512
-            self.ultramem_layers = [1]
+            self.ultramem_layers = [5, 11]
             return
         if scale == "mid_500m":
             self.d_model = 1024
@@ -148,10 +151,10 @@ class BaseMinotaurConfig:
             self.batch_size = 4
             self.grad_accum_steps = 1
             self.ultramem_keys_sqrt = 768
-            self.ultramem_num_tables = 2
+            self.ultramem_num_tables = 1
             self.ultramem_top_k = 16
             self.ultramem_val_dim = 640
-            self.ultramem_layers = [1]
+            self.ultramem_layers = [7, 15]
             return
         if scale == "target_3b":
             self.d_model = 2048
@@ -167,10 +170,10 @@ class BaseMinotaurConfig:
             self.batch_size = 2
             self.grad_accum_steps = 2
             self.ultramem_keys_sqrt = 1024
-            self.ultramem_num_tables = 2
+            self.ultramem_num_tables = 1
             self.ultramem_top_k = 16
             self.ultramem_val_dim = 1152
-            self.ultramem_layers = [1]
+            self.ultramem_layers = [7, 19]
             return
         raise ValueError(f"Unbekanntes Scale-Preset: {scale!r}")
 
@@ -191,6 +194,10 @@ class ModelAConfig(BaseMinotaurConfig):
     use_offline_distill: bool = False
     teacher_model_name: str | None = None
     distill_top_k: int = 16
+    distill_max_chunks: int = 1024
+    distill_mix_prob: float = 0.5
+    distill_batch_size: int = 4
+    distill_load_in_4bit: bool = True
     distill_alpha: float = 0.5
     distill_temp: float = 2.0
 

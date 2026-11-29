@@ -71,12 +71,28 @@ class MinotaurModelA(MinotaurBackbone): # assembled by gemini, i know i use it a
         src_sd: dict[str, torch.Tensor] = payload.get("model_state", payload)
         dst_sd = self.state_dict()
 
-        # Anzahl Source-Layer erkennen für GStack / Depth-Pruning
         src_layer_indices = sorted(
             {int(k.split(".")[1]) for k in src_sd if k.startswith("layers.") and k.split(".")[1].isdigit()}
         )
         n_src = len(src_layer_indices)
         n_dst = len(self.layers)
+
+        if mode == "exact" and n_src != n_dst:
+            raise ValueError(f"warm_start mode='exact' erfordert gleiche Layerzahl ({n_src} != {n_dst}).")
+
+        src_d = src_sd["tok_emb.weight"].shape[1] if "tok_emb.weight" in src_sd else self.cfg.d_model
+        dst_d = self.cfg.d_model
+        width_mult = float(dst_d) / float(max(1, src_d))
+
+        if mode == "auto":
+            if n_src == n_dst and src_d == dst_d:
+                eff_mode = "exact"
+            elif dst_d >= src_d and n_dst >= n_src:
+                eff_mode = "hyperclone_gstack"
+            else:
+                eff_mode = "minitron_prune"
+        else:
+            eff_mode = mode
 
         copied, adapted, skipped = 0, 0, 0
         # 1. Nicht-Layer-Gewichte (tok_emb, ln_f)
@@ -90,6 +106,8 @@ class MinotaurModelA(MinotaurBackbone): # assembled by gemini, i know i use it a
             if s_t.shape == dst_t.shape:
                 dst_t.copy_(s_t.to(dst_t.dtype))
                 copied += 1
+            elif eff_mode == "exact":
+                raise ValueError(f"warm_start mode='exact' Shape-Mismatch bei '{k}': {s_t.shape} vs {dst_t.shape}")
             elif s_t.ndim == 2 and dst_t.ndim == 2:
                 if "tok_emb" in k:
                     rep_in = math.ceil(dst_t.shape[1] / s_t.shape[1])
@@ -102,11 +120,27 @@ class MinotaurModelA(MinotaurBackbone): # assembled by gemini, i know i use it a
                 dst_t.copy_(_adapt_tensor_1d(s_t, dst_t.numel()).to(dst_t.dtype))
                 adapted += 1
 
-        # 2. Layer-Gewichte (GStack / Minitron Depth Mapping, UltraMemV2 bei sparse_upcycle skippen)
+        if (not self.cfg.use_mup) and eff_mode == "hyperclone_gstack" and width_mult > 1.0:
+            self.ln_f.weight.div_(width_mult)
+
+        # 2. Layer-Gewichte (4er-Zyklus-GStack bei HyperCloning oder Depth-Pruning; UltraMemV2 bei sparse_upcycle skippen)
+        use_cycles = self.cfg.use_lfm3_hybrid and (n_src % 4 == 0) and (n_dst % 4 == 0)
+        n_src_cyc = max(1, n_src // 4)
+        n_dst_cyc = max(1, n_dst // 4)
+
         for idx_dst in range(n_dst):
-            idx_src = src_layer_indices[(idx_dst * n_src) // n_dst] if n_src > 0 else 0
+            if use_cycles:
+                cyc_dst, mod = divmod(idx_dst, 4)
+                cyc_src = (cyc_dst * n_src_cyc) // n_dst_cyc
+                is_new_copy = (eff_mode == "hyperclone_gstack") and (cyc_dst > 0) and (((cyc_dst - 1) * n_src_cyc) // n_dst_cyc == cyc_src)
+                idx_src = src_layer_indices[cyc_src * 4 + mod]
+            else:
+                idx_src = src_layer_indices[(idx_dst * n_src) // n_dst] if n_src > 0 else 0
+                is_new_copy = (eff_mode == "hyperclone_gstack") and (idx_dst > 0) and (((idx_dst - 1) * n_src) // n_dst == (idx_dst * n_src) // n_dst)
+
             src_prefix = f"layers.{idx_src}."
             dst_prefix = f"layers.{idx_dst}."
+            dst_blk = self.layers[idx_dst]
             for k, dst_t in dst_sd.items():
                 if not k.startswith(dst_prefix):
                     continue
@@ -121,8 +155,20 @@ class MinotaurModelA(MinotaurBackbone): # assembled by gemini, i know i use it a
                 if s_t.shape == dst_t.shape:
                     dst_t.copy_(s_t.to(dst_t.dtype))
                     copied += 1
+                elif eff_mode == "exact":
+                    raise ValueError(f"warm_start mode='exact' Shape-Mismatch bei '{k}': {s_t.shape} vs {dst_t.shape}")
                 elif s_t.ndim == 2 and dst_t.ndim == 2:
-                    dst_t.copy_(_adapt_tensor_2d(s_t.float(), dst_t.shape).to(dst_t.dtype))
+                    is_conv_in_proj = (
+                        dst_blk.mixer_type == "conv"
+                        and k.startswith(dst_prefix + "mixer.in_proj.")
+                        and (k.endswith(".up.weight") or k == dst_prefix + "mixer.in_proj.weight")
+                    )
+                    if is_conv_in_proj:
+                        c_out = dst_t.shape[0] // 3
+                        chunks = [_adapt_tensor_2d(c.float(), (c_out, dst_t.shape[1])) for c in s_t.chunk(3, dim=0)]
+                        dst_t.copy_(torch.cat(chunks, dim=0).to(dst_t.dtype))
+                    else:
+                        dst_t.copy_(_adapt_tensor_2d(s_t.float(), dst_t.shape).to(dst_t.dtype))
                     adapted += 1
                 elif s_t.ndim == 1 and dst_t.ndim == 1:
                     dst_t.copy_(_adapt_tensor_1d(s_t, dst_t.numel()).to(dst_t.dtype))
@@ -132,12 +178,25 @@ class MinotaurModelA(MinotaurBackbone): # assembled by gemini, i know i use it a
                     dst_t.copy_(s_t.repeat(rep_c, 1, 1)[: dst_t.shape[0]].to(dst_t.dtype))
                     adapted += 1
 
+            if is_new_copy:
+                for proj_mod in (dst_blk.mixer.out_proj, dst_blk.mlp.w_out):
+                    if hasattr(proj_mod, "up"):
+                        proj_mod.up.weight.zero_()
+                    elif hasattr(proj_mod, "weight"):
+                        proj_mod.weight.zero_()
+
         return {"copied": copied, "adapted": adapted, "skipped": skipped}
 
     @torch.no_grad()
-    def warm_start_from_hf(self, hf_model_name_or_path: str) -> dict[str, Any]: #this allows us to import weights from other models
-        from transformers import AutoModelForCausalLM
+    def warm_start_from_hf(self, hf_model_name_or_path: str) -> dict[str, Any]:
+        """Überträgt kompatible GPT-2-Embeddings eines HF-Modells; LFM3+CoLA+MLA-Layer bleiben frisch initialisiert."""
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        t_tok = AutoTokenizer.from_pretrained(hf_model_name_or_path)
+        if len(t_tok) > self.tok_emb.weight.shape[0]:
+            raise ValueError(
+                f"HF-Modell '{hf_model_name_or_path}' Vocab ({len(t_tok)}) > Student-Vocab ({self.tok_emb.weight.shape[0]})."
+            )
         hf_model = AutoModelForCausalLM.from_pretrained(hf_model_name_or_path, torch_dtype=torch.bfloat16)
         hf_sd = hf_model.state_dict()
         transferred = 0
@@ -149,4 +208,8 @@ class MinotaurModelA(MinotaurBackbone): # assembled by gemini, i know i use it a
                 transferred += 1
                 break
         del hf_model
-        return {"hf_source": hf_model_name_or_path, "transferred_tensors": transferred}
+        return {
+            "hf_source": hf_model_name_or_path,
+            "transferred_tensors": transferred,
+            "note": "Nur Embeddings übertragen (fremde HF-Architektur != LFM3+CoLA+MLA).",
+        }

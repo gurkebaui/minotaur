@@ -23,14 +23,19 @@ import torch
 
 from minotaur_models.configs import ModelAConfig, ModelBConfig
 from minotaur_models.data import (
-    GPT2TokenizerWrapper,
+    HFTokenizerWrapper,
     OfflineTopKDistillCache,
     PackedDataset,
     prepare_or_load_corpus,
 )
 from minotaur_models.model_a import MinotaurModelA
 from minotaur_models.model_b import MinotaurModelB
-from minotaur_models.optim import ModelEMA, WSDScheduler, build_optimizer
+from minotaur_models.optim import (
+    ModelEMA,
+    WSDScheduler,
+    build_optimizer,
+    clip_grad_norm_with_sparse,
+)
 
 
 def _make_run_dir(root: Path, model_tag: str, scale: str, user_tag: str) -> Path:
@@ -72,7 +77,15 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     p.add_argument("--warm-start", type=str, default=None, help="Nur Modell A: Pfad zu Minotaur-Checkpoint")
     p.add_argument("--warm-start-hf", type=str, default=None, help="Nur Modell A: HuggingFace Modellname")
     p.add_argument("--distill-teacher", type=str, default=None, help="Nur Modell A: Teacher-Modell für Offline Top-16 Distill")
+    p.add_argument("--distill-max-chunks", type=int, default=1024, help="Nur Modell A: Anzahl gecachter Teacher-Chunks")
+    p.add_argument("--distill-mix-prob", type=float, default=0.5, help="Nur Modell A: Anteil Distill-Batches (0..1)")
+    p.add_argument("--distill-batch-size", type=int, default=4, help="Nur Modell A: Batch-Size beim Offline-Preprocess")
+    p.add_argument("--distill-no-4bit", action="store_true", help="Nur Modell A: Teacher in BF16 statt 4-Bit laden")
+    p.add_argument("--distill-only-cached", action="store_true", help="Nur Modell A: Ausschließlich auf gecachten Distill-Chunks trainieren")
+    p.add_argument("--tokenizer", type=str, default=None, help="HF Tokenizer-Name (Default: gpt2, bzw. Teacher bei Modell A)")
+    p.add_argument("--schedule-by", choices=["auto", "steps", "time"], default="auto", help="WSD/Growth Progress-Basis")
     p.add_argument("--no-self-growth", action="store_true", help="Nur Modell B: Stage-1-Wachstum überspringen")
+    p.add_argument("--resume", type=str, default=None, help="Pfad zu checkpoint_latest.pt zum Fortsetzen")
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--tag", type=str, default="")
@@ -87,12 +100,18 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         if args.distill_teacher:
             cfg.use_offline_distill = True
             cfg.teacher_model_name = args.distill_teacher
+        cfg.distill_max_chunks = max(1, int(args.distill_max_chunks))
+        cfg.distill_mix_prob = max(0.0, min(1.0, float(args.distill_mix_prob)))
+        cfg.distill_batch_size = max(1, int(args.distill_batch_size))
+        cfg.distill_load_in_4bit = not args.distill_no_4bit
+        cfg.tokenizer_name = args.tokenizer or args.distill_teacher or "gpt2"
     else:
         if args.warm_start or args.warm_start_hf or args.distill_teacher:
             raise ValueError("Modell B ist strikt 100% From Scratch — keine externen Checkpoints oder Teacher erlaubt!")
         cfg = ModelBConfig()
         cfg.apply_scale(args.scale)
         cfg.apply_hardware(args.hardware)
+        cfg.tokenizer_name = args.tokenizer or "gpt2"
         if args.no_self_growth:
             cfg.use_self_growth = False
 
@@ -121,7 +140,14 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    tok = GPT2TokenizerWrapper()
+    tok = HFTokenizerWrapper(cfg.tokenizer_name)
+    if tok.vocab_size > cfg.vocab_size:
+        cfg.vocab_size = ((tok.vocab_size + 63) // 64) * 64
+    if cfg.vocab_size > 65_536:
+        cfg.hardware.cce_chunk_size = min(cfg.hardware.cce_chunk_size, max(128, (1024 * 50304) // cfg.vocab_size))
+        log(f"[Vocab] Großes Vokabular ({cfg.vocab_size}) -> CCE chunk_size={cfg.hardware.cce_chunk_size}")
+    (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+
     meta = prepare_or_load_corpus(args.dataset, tok, Path(args.cache_dir), logger=log)
     train_ds = PackedDataset(meta["train_bin"], cfg.seq_len, meta["eos_id"])
     val_ds = PackedDataset(meta["val_bin"], cfg.seq_len, meta["eos_id"])
@@ -129,27 +155,51 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     distill_cache = None
     if isinstance(cfg, ModelAConfig) and cfg.use_offline_distill and cfg.teacher_model_name:
         distill_cache = OfflineTopKDistillCache(
-            cfg.teacher_model_name, train_ds, Path(args.cache_dir), top_k=cfg.distill_top_k, device=str(device), logger=log
+            cfg.teacher_model_name,
+            train_ds,
+            Path(args.cache_dir),
+            top_k=cfg.distill_top_k,
+            max_chunks=cfg.distill_max_chunks,
+            device=str(device),
+            logger=log,
+            student_tokenizer=tok,
+            batch_size=cfg.distill_batch_size,
+            load_in_4bit=cfg.distill_load_in_4bit,
         )
 
-    # Model initialization
+    resume_payload = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    resumed_grew = bool(resume_payload.get("grew", False)) if resume_payload else False
+
+    # Model initialization (direkt auf Target-Device + BF16 bei CUDA, vermeidet 21 GB CPU-FP32-Init bei 3B)
     is_growth = isinstance(cfg, ModelBConfig) and cfg.use_self_growth
-    if isinstance(cfg, ModelAConfig):
-        raw_model = MinotaurModelA(cfg)
+    prev_dtype = torch.get_default_dtype()
+    try:
+        if device.type == "cuda":
+            torch.set_default_dtype(torch.bfloat16)
+        with torch.device(device):
+            if isinstance(cfg, ModelAConfig):
+                raw_model = MinotaurModelA(cfg)
+                active_cfg = cfg
+            else:
+                if is_growth and not resumed_grew:
+                    raw_model, active_cfg = MinotaurModelB.build_stage1(cfg)
+                    log(f"[ModelB] Stage-1 From-Scratch Init: d_model={active_cfg.d_model}, n_layers={active_cfg.n_layers}")
+                else:
+                    raw_model = MinotaurModelB(cfg, zero_init_ultramem=resumed_grew)
+                    active_cfg = cfg
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    if resume_payload is not None:
+        raw_model.load_state_dict(resume_payload["model_state"])
+        log(f"[Resume] Modell-Gewichte geladen aus '{args.resume}' (step={resume_payload.get('step', 0)}, grew={resumed_grew})")
+    elif isinstance(cfg, ModelAConfig):
         if cfg.warm_start_path:
             ws = raw_model.warm_start_from_checkpoint(cfg.warm_start_path, mode=cfg.warm_start_mode)
             log(f"[ModelA] Warm-Start aus '{cfg.warm_start_path}': {ws}")
         elif cfg.warm_start_hf:
             ws = raw_model.warm_start_from_hf(cfg.warm_start_hf)
             log(f"[ModelA] HF Warm-Start: {ws}")
-        active_cfg = cfg
-    else:
-        if is_growth:
-            raw_model, active_cfg = MinotaurModelB.build_stage1(cfg)
-            log(f"[ModelB] Stage-1 From-Scratch Init: d_model={active_cfg.d_model}, n_layers={active_cfg.n_layers}")
-        else:
-            raw_model = MinotaurModelB(cfg)
-            active_cfg = cfg
 
     raw_model = raw_model.to(device=device, dtype=torch.bfloat16)
     p_sum = raw_model.parameter_summary()
@@ -164,25 +214,53 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     metrics_path = run_dir / "metrics.jsonl"
     budget_sec = cfg.max_minutes * 60.0
     t_start = time.perf_counter()
+    paused_sec = 0.0
+    elapsed_offset = 0.0
     step = 0
-    grew = False
+    grew = resumed_grew
+    growth_step: int | None = resume_payload.get("growth_step") if resume_payload else None
+
+    if resume_payload is not None:
+        if "optimizer_state" in resume_payload and hasattr(optimizer, "load_state_dict"):
+            optimizer.load_state_dict(resume_payload["optimizer_state"])
+        if ema is not None and resume_payload.get("ema_state") is not None:
+            ema.load_state_dict(resume_payload["ema_state"])
+        if "rng_state" in resume_payload:
+            rng.setstate(resume_payload["rng_state"])
+        step = int(resume_payload.get("step", 0))
+        elapsed_offset = float(resume_payload.get("train_elapsed", 0.0))
+
+    def _compute_progress(cur_step: int, train_elapsed: float) -> float:
+        if args.schedule_by == "steps":
+            return cur_step / max(1, cfg.max_steps)
+        if args.schedule_by == "time":
+            return train_elapsed / max(1e-3, budget_sec)
+        return max(cur_step / max(1, cfg.max_steps), train_elapsed / max(1e-3, budget_sec))
 
     exec_model.train()
-    while step < cfg.max_steps and (time.perf_counter() - t_start) < budget_sec:
-        progress = max(step / max(1, cfg.max_steps), (time.perf_counter() - t_start) / max(1e-3, budget_sec))
+    while step < cfg.max_steps and (elapsed_offset + (time.perf_counter() - t_start) - paused_sec) < budget_sec:
+        train_elapsed = elapsed_offset + (time.perf_counter() - t_start) - paused_sec
+        progress = _compute_progress(step, train_elapsed)
 
         if is_growth and (not grew) and progress >= cfg.growth_split_frac:
             grew = True
+            growth_step = step
+            t_pause = time.perf_counter()
             _, pre_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=8)
             if lomo is not None:
                 lomo.remove()
             del optimizer, exec_model
+            if device.type == "cuda":
+                torch._dynamo.reset()
+                gc.collect()
+                torch.cuda.empty_cache()
             raw_model = raw_model.grow_to_target(cfg).to(device=device, dtype=torch.bfloat16)
             exec_model = torch.compile(raw_model, mode=cfg.hardware.compile_mode, fullgraph=False) if (cfg.hardware.use_compile and device.type == "cuda") else raw_model
             optimizer, lomo = build_optimizer(raw_model, cfg)
             ema = ModelEMA(raw_model, decay=cfg.ema_decay, update_every=cfg.ema_update_every) if cfg.use_ema else None
             active_cfg = cfg
             _, post_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=8)
+            paused_sec += time.perf_counter() - t_pause
             p_sum2 = raw_model.parameter_summary()
             log(f"[ModelB] Self-Growth ausgeführt -> {p_sum2['total']/1e6:.2f}M Params | BPB: {pre_bpb:.4f} -> {post_bpb:.4f}")
 
@@ -191,6 +269,8 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
             cur_seq = min(active_cfg.seq_len, max(256, active_cfg.seq_len // 2))
 
         lr_scale = wsd.get_lr_scale_by_progress(progress)
+        if growth_step is not None and (step - growth_step) < 200:
+            lr_scale *= float(step - growth_step + 1) / 200.0
         if lomo is not None:
             lomo.begin_step(lr_scale)
         else:
@@ -199,8 +279,19 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         t0 = time.perf_counter()
         loss_val = 0.0
         for _ in range(active_cfg.grad_accum_steps):
-            x, y, d, b_idx = train_ds.sample_batch(active_cfg.batch_size, cur_seq, rng, device)
-            d_ids, d_lps = distill_cache.get_batch(b_idx, cur_seq, device) if distill_cache is not None else (None, None)
+            if distill_cache is not None:
+                use_distill = args.distill_only_cached or (rng.random() < cfg.distill_mix_prob)
+                if use_distill:
+                    x, y, d, b_idx = train_ds.sample_batch(
+                        active_cfg.batch_size, cur_seq, rng, device, max_chunk_idx=distill_cache.max_chunks
+                    )
+                    d_ids, d_lps = distill_cache.get_batch(b_idx, cur_seq, device)
+                else:
+                    x, y, d, _ = train_ds.sample_batch(active_cfg.batch_size, cur_seq, rng, device, max_chunk_idx=None)
+                    d_ids, d_lps = None, None
+            else:
+                x, y, d, _ = train_ds.sample_batch(active_cfg.batch_size, cur_seq, rng, device, max_chunk_idx=None)
+                d_ids, d_lps = None, None
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 h = exec_model(x, doc_ids=d if active_cfg.use_doc_masking else None)
                 if isinstance(raw_model, MinotaurModelA):
@@ -213,7 +304,7 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         if lomo is not None:
             grad_norm = lomo.end_step()
         else:
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), active_cfg.grad_clip))
+            grad_norm = clip_grad_norm_with_sparse(raw_model.parameters(), active_cfg.grad_clip)
             optimizer.step(lr_scale=lr_scale)
 
         if ema is not None:
@@ -228,24 +319,41 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
             log(f"step={step:>5} loss={loss_val:.4f} tps={tps:>8.1f} gn={grad_norm:.2f}")
 
         if step > 0 and step % active_cfg.eval_every_steps == 0:
+            t_pause = time.perf_counter()
             vl, vb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=16)
+            paused_sec += time.perf_counter() - t_pause
             log(f"[Eval] step={step} val_loss={vl:.4f} val_bpb={vb:.4f}")
 
         if step > 0 and step % active_cfg.save_every_steps == 0:
-            torch.save({"config": active_cfg.to_dict(), "model_state": raw_model.state_dict(), "step": step}, run_dir / "checkpoint_latest.pt")
+            torch.save(
+                {
+                    "config": active_cfg.to_dict(),
+                    "model_state": raw_model.state_dict(),
+                    "optimizer_state": optimizer.state_dict() if hasattr(optimizer, "state_dict") else None,
+                    "ema_state": ema.state_dict() if ema is not None else None,
+                    "step": step + 1,
+                    "grew": grew,
+                    "growth_step": growth_step,
+                    "train_elapsed": elapsed_offset + (time.perf_counter() - t_start) - paused_sec,
+                    "rng_state": rng.getstate(),
+                },
+                run_dir / "checkpoint_latest.pt",
+            )
 
         step += 1
 
-    # Finale Validation (mit EMA) & Checkpoint
+    # Finale Validation (Raw + EMA getrennt geloggt) & Checkpoint
+    val_loss_raw, val_bpb_raw = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=32)
+    val_loss, val_bpb = val_loss_raw, val_bpb_raw
     if ema is not None:
         ema.apply_to(raw_model)
-    val_loss, val_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=32)
+        val_loss, val_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=32)
     peak_mb = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0) if device.type == "cuda" else 0.0
-    torch.save({"config": active_cfg.to_dict(), "model_state": raw_model.state_dict(), "step": step, "val_bpb": val_bpb}, run_dir / "checkpoint_final.pt")
+    torch.save({"config": active_cfg.to_dict(), "model_state": raw_model.state_dict(), "step": step, "val_bpb": val_bpb, "val_bpb_raw": val_bpb_raw}, run_dir / "checkpoint_final.pt")
 
     prompt_ids = torch.tensor([tok.encode("The future of artificial intelligence")], dtype=torch.long, device=device)
     gen_ids = raw_model.generate(prompt_ids, max_new_tokens=32)
-    log(f"[Fertig] steps={step} val_loss={val_loss:.4f} val_bpb={val_bpb:.4f} peak_vram={peak_mb:.1f} MB")
+    log(f"[Fertig] steps={step} val_bpb_raw={val_bpb_raw:.4f} val_bpb_ema={val_bpb:.4f} val_loss={val_loss:.4f} peak_vram={peak_mb:.1f} MB")
     log(f"[Sample] {tok.decode(gen_ids[0].tolist())!r}")
     gc.collect()
     return 0

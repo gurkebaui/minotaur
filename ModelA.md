@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Status-Hinweis:** Dieses Dokument ist der ursprüngliche Entwurfs-Plan für Modell A. Nach Durchführung aller 15 Mini-Experimente (`minotaur_exp/`) definiert **[ARCHITECTURE.md](file:///home/henry/Documents/Henry/minotaur/ARCHITECTURE.md)** die finale, empirisch bereinigte Architektur (verworfene Draft-Module wie *SuperBPE*, *MTP*, *JEST*, *Rho-1++* und *Ada-FP8* sind dort ausgeschlossen).
+
 # Modell A: 3B Transformer in 4–7 Tagen auf RTX 4060 Ti 16 GB (Externe Modelle erlaubt)
 
 ## Rahmenbedingungen & Zielsetzung

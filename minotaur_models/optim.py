@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 
 
-def fp32_to_bf16_sr(x: torch.Tensor) -> torch.Tensor:
+def _fp32_to_bf16_sr_impl(x: torch.Tensor) -> torch.Tensor:
     """Konvertiert FP32 -> BF16 mittels unverzerrtem Stochastic Rounding auf GPU."""
     if x.dtype != torch.float32:
         x = x.float()
@@ -25,7 +25,7 @@ def fp32_to_bf16_sr(x: torch.Tensor) -> torch.Tensor:
     return rounded.view(torch.float32).to(torch.bfloat16)
 
 
-def quantize_blockwise_int8(x: torch.Tensor, block_size: int = 256) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_blockwise_int8_impl(x: torch.Tensor, block_size: int = 256) -> tuple[torch.Tensor, torch.Tensor]:
     """Blockweise symmetrische INT8-Quantisierung mit FP32-Scales."""
     flat = x.reshape(-1)
     n = flat.numel()
@@ -38,18 +38,16 @@ def quantize_blockwise_int8(x: torch.Tensor, block_size: int = 256) -> tuple[tor
     return q, scales.squeeze(1).to(torch.float32)
 
 
-def dequantize_blockwise_int8(
+def _dequantize_blockwise_int8_impl(
     q: torch.Tensor,
     scales: torch.Tensor,
-    orig_shape: torch.Size,
-    dtype: torch.dtype = torch.float32,
+    numel: int,
 ) -> torch.Tensor:
     deq = (q.float() * scales.float().unsqueeze(1)).reshape(-1)
-    numel = math.prod(orig_shape)
-    return deq[:numel].view(orig_shape).to(dtype)
+    return deq[:numel]
 
 
-def newton_schulz_5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+def _newton_schulz_5_impl(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     """Muon 5-Step Quintic Newton-Schulz Orthogonalisierung."""
     a, b, c = 3.4445, -4.7750, 2.0315
     X = G.bfloat16()
@@ -64,6 +62,43 @@ def newton_schulz_5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     if transposed:
         X = X.t()
     return X
+
+
+_COMPILED_OPS: dict[str, object] = {}
+
+
+def _get_compiled_op(name: str, fn, use_compile: bool):
+    if not use_compile or not torch.cuda.is_available():
+        return fn
+    if name not in _COMPILED_OPS:
+        _COMPILED_OPS[name] = torch.compile(fn, dynamic=True)
+    return _COMPILED_OPS[name]
+
+
+def fp32_to_bf16_sr(x: torch.Tensor, use_compile: bool = False) -> torch.Tensor:
+    fn = _get_compiled_op("sr", _fp32_to_bf16_sr_impl, use_compile and x.is_cuda)
+    return fn(x)
+
+
+def quantize_blockwise_int8(x: torch.Tensor, block_size: int = 256, use_compile: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    fn = _get_compiled_op("q8", _quantize_blockwise_int8_impl, use_compile and x.is_cuda)
+    return fn(x, block_size)
+
+
+def dequantize_blockwise_int8(
+    q: torch.Tensor,
+    scales: torch.Tensor,
+    orig_shape: torch.Size,
+    dtype: torch.dtype = torch.float32,
+    use_compile: bool = False,
+) -> torch.Tensor:
+    fn = _get_compiled_op("dq8", _dequantize_blockwise_int8_impl, use_compile and q.is_cuda)
+    return fn(q, scales, math.prod(orig_shape)).view(orig_shape).to(dtype)
+
+
+def newton_schulz_5(G: torch.Tensor, steps: int = 5, use_compile: bool = False) -> torch.Tensor:
+    fn = _get_compiled_op("ns5", _newton_schulz_5_impl, use_compile and G.is_cuda)
+    return fn(G, steps)
 
 
 def _is_muon_candidate(name: str, param: nn.Parameter) -> bool:
@@ -91,6 +126,8 @@ class Muon8BitOptimizer:
         pure_bf16_sr: bool = True,
         momentum: float = 0.95,
         block_size: int = 256,
+        use_compile: bool = True,
+        mup_width_scale: float = 1.0,
     ):
         self.lr = lr
         self.muon_lr = muon_lr
@@ -98,6 +135,8 @@ class Muon8BitOptimizer:
         self.pure_bf16_sr = pure_bf16_sr
         self.momentum = momentum
         self.block_size = block_size
+        self.use_compile = use_compile
+        self.mup_width_scale = mup_width_scale
         self.named_params: list[tuple[str, nn.Parameter]] = [(n, p) for n, p in named_params if p.requires_grad]
         self.param_to_name: dict[int, str] = {id(p): n for n, p in self.named_params}
         self.state: dict[int, dict] = {}
@@ -120,7 +159,7 @@ class Muon8BitOptimizer:
                     p_fp32.mul_(1.0 - eff_lr * wd)
                 p_fp32.add_(update_fp32, alpha=-eff_lr)
                 if self.pure_bf16_sr and p.dtype == torch.bfloat16:
-                    p.data.copy_(fp32_to_bf16_sr(p_fp32))
+                    p.data.copy_(fp32_to_bf16_sr(p_fp32, use_compile=self.use_compile))
                 else:
                     p.data.copy_(p_fp32.to(p.dtype))
                 return
@@ -134,7 +173,7 @@ class Muon8BitOptimizer:
                     c_fp32.mul_(1.0 - eff_lr * wd)
                 c_fp32.add_(u_flat[start:end], alpha=-eff_lr)
                 if self.pure_bf16_sr and p.dtype == torch.bfloat16:
-                    p_flat[start:end].copy_(fp32_to_bf16_sr(c_fp32))
+                    p_flat[start:end].copy_(fp32_to_bf16_sr(c_fp32, use_compile=self.use_compile))
                 else:
                     p_flat[start:end].copy_(c_fp32.to(p.dtype))
 
@@ -150,44 +189,109 @@ class Muon8BitOptimizer:
                 st["v_row"] = torch.zeros(p.shape[0], device=p.device, dtype=torch.float32)
             v_row = st["v_row"]
             with torch.no_grad():
+                row_chunk = 16_384
+                if grad.is_sparse:
+                    g_sp = grad.coalesce()
+                    active_rows = g_sp.indices()[0]
+                    if active_rows.numel() == 0:
+                        return
+                    g_vals = g_sp.values()
+                    for s_i in range(0, active_rows.numel(), row_chunk):
+                        idx = active_rows[s_i : s_i + row_chunk]
+                        g_sub = g_vals[s_i : s_i + row_chunk].float()
+                        row_sq = g_sub.pow(2).mean(dim=1)
+                        prev_vr = v_row.index_select(0, idx)
+                        vr_sub = torch.where(prev_vr == 0.0, row_sq, prev_vr * beta2 + row_sq * (1.0 - beta2))
+                        v_row.index_copy_(0, idx, vr_sub)
+                        upd = (g_sub / (vr_sub.unsqueeze(1).sqrt() + eps)).clamp(-10.0, 10.0)
+                        p_sub = p.data.index_select(0, idx).float()
+                        if self.weight_decay > 0.0:
+                            p_sub.mul_(1.0 - eff_lr * self.weight_decay)
+                        p_sub.add_(upd, alpha=-eff_lr)
+                        if self.pure_bf16_sr and p.dtype == torch.bfloat16:
+                            p.data.index_copy_(0, idx, fp32_to_bf16_sr(p_sub, use_compile=self.use_compile))
+                        else:
+                            p.data.index_copy_(0, idx, p_sub.to(p.dtype))
+                    return
+
                 active_rows = torch.nonzero(grad.abs().amax(dim=1) > 0, as_tuple=False).squeeze(-1)
                 if active_rows.numel() == 0:
                     return
-                bias_corr = 1.0 - beta2**t
-                row_chunk = 16_384
                 for s_i in range(0, active_rows.numel(), row_chunk):
                     idx = active_rows[s_i : s_i + row_chunk]
                     g_sub = grad.index_select(0, idx).float()
                     row_sq = g_sub.pow(2).mean(dim=1)
-                    vr_sub = v_row.index_select(0, idx).mul_(beta2).add_(row_sq, alpha=1.0 - beta2)
+                    prev_vr = v_row.index_select(0, idx)
+                    vr_sub = torch.where(prev_vr == 0.0, row_sq, prev_vr * beta2 + row_sq * (1.0 - beta2))
                     v_row.index_copy_(0, idx, vr_sub)
-                    v_hat = (vr_sub / bias_corr).unsqueeze(1)
-                    upd = g_sub / (v_hat.sqrt() + eps)
+                    upd = (g_sub / (vr_sub.unsqueeze(1).sqrt() + eps)).clamp(-10.0, 10.0)
                     p_sub = p.data.index_select(0, idx).float()
                     if self.weight_decay > 0.0:
                         p_sub.mul_(1.0 - eff_lr * self.weight_decay)
                     p_sub.add_(upd, alpha=-eff_lr)
                     if self.pure_bf16_sr and p.dtype == torch.bfloat16:
-                        p.data.index_copy_(0, idx, fp32_to_bf16_sr(p_sub))
+                        p.data.index_copy_(0, idx, fp32_to_bf16_sr(p_sub, use_compile=self.use_compile))
                     else:
                         p.data.index_copy_(0, idx, p_sub.to(p.dtype))
             return
 
-        g = grad.float()
+        # Gechunktes 8-bit AdamW für große Tensoren (z. B. tok_emb bei 3B -> ~64 MB statt ~1.65 GB Peak)
+        if p.numel() > 16_000_000 and not grad.is_sparse:
+            n_elems = p.numel()
+            n_blocks = (n_elems + self.block_size - 1) // self.block_size
+            if "m_q" not in st:
+                st["m_q"] = torch.zeros((n_blocks, self.block_size), device=p.device, dtype=torch.int8)
+                st["m_s"] = torch.ones((n_blocks,), device=p.device, dtype=torch.float32) * 1e-12
+                st["v_q"] = torch.zeros((n_blocks, self.block_size), device=p.device, dtype=torch.int8)
+                st["v_s"] = torch.ones((n_blocks,), device=p.device, dtype=torch.float32) * 1e-12
+            p_flat = p.data.view(-1)
+            g_flat = grad.reshape(-1)
+            chunk_blocks = 16_384
+            bc1 = 1.0 - beta1**t
+            bc2 = 1.0 - beta2**t
+            with torch.no_grad():
+                for b0 in range(0, n_blocks, chunk_blocks):
+                    b1 = min(b0 + chunk_blocks, n_blocks)
+                    e0 = b0 * self.block_size
+                    e1 = min(b1 * self.block_size, n_elems)
+                    g_c = g_flat[e0:e1].float()
+                    m_c = dequantize_blockwise_int8(st["m_q"][b0:b1], st["m_s"][b0:b1], g_c.shape, torch.float32, use_compile=self.use_compile)
+                    v_sqrt_c = dequantize_blockwise_int8(st["v_q"][b0:b1], st["v_s"][b0:b1], g_c.shape, torch.float32, use_compile=self.use_compile)
+                    v_c = v_sqrt_c.pow(2)
+                    m_c.mul_(beta1).add_(g_c, alpha=1.0 - beta1)
+                    v_c.mul_(beta2).addcmul_(g_c, g_c, value=1.0 - beta2)
+                    mq, ms = quantize_blockwise_int8(m_c, self.block_size, use_compile=self.use_compile)
+                    vq, vs = quantize_blockwise_int8(v_c.clamp(min=0.0).sqrt(), self.block_size, use_compile=self.use_compile)
+                    st["m_q"][b0:b1].copy_(mq)
+                    st["m_s"][b0:b1].copy_(ms)
+                    st["v_q"][b0:b1].copy_(vq)
+                    st["v_s"][b0:b1].copy_(vs)
+                    upd_c = ((m_c / bc1) / ((v_c / bc2).sqrt() + eps)).clamp(-10.0, 10.0)
+                    p_c = p_flat[e0:e1].float()
+                    if self.weight_decay > 0.0:
+                        p_c.mul_(1.0 - eff_lr * self.weight_decay)
+                    p_c.add_(upd_c, alpha=-eff_lr)
+                    if self.pure_bf16_sr and p.dtype == torch.bfloat16:
+                        p_flat[e0:e1].copy_(fp32_to_bf16_sr(p_c, use_compile=self.use_compile))
+                    else:
+                        p_flat[e0:e1].copy_(p_c.to(p.dtype))
+            return
+
+        g = grad.to_dense().float() if grad.is_sparse else grad.float()
         if "m_q" not in st:
             m = torch.zeros_like(g)
             v = torch.zeros_like(g)
         else:
-            m = dequantize_blockwise_int8(st["m_q"], st["m_s"], p.shape, torch.float32)
-            v_sqrt = dequantize_blockwise_int8(st["v_q"], st["v_s"], p.shape, torch.float32)
+            m = dequantize_blockwise_int8(st["m_q"], st["m_s"], p.shape, torch.float32, use_compile=self.use_compile)
+            v_sqrt = dequantize_blockwise_int8(st["v_q"], st["v_s"], p.shape, torch.float32, use_compile=self.use_compile)
             v = v_sqrt.pow(2)
 
         m.mul_(beta1).add_(g, alpha=1.0 - beta1)
         v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
 
-        st["m_q"], st["m_s"] = quantize_blockwise_int8(m, self.block_size)
+        st["m_q"], st["m_s"] = quantize_blockwise_int8(m, self.block_size, use_compile=self.use_compile)
         # sqrt(v) in INT8 speichern verhindert v->0 Underflow auf spärlichen Embeddings
-        st["v_q"], st["v_s"] = quantize_blockwise_int8(v.clamp(min=0.0).sqrt(), self.block_size)
+        st["v_q"], st["v_s"] = quantize_blockwise_int8(v.clamp(min=0.0).sqrt(), self.block_size, use_compile=self.use_compile)
 
         m_hat = m / (1.0 - beta1**t)
         v_hat = v / (1.0 - beta2**t)
@@ -196,27 +300,31 @@ class Muon8BitOptimizer:
 
     def step_single_param(self, p: nn.Parameter, grad: torch.Tensor, lr_scale: float = 1.0) -> None:
         name = self.param_to_name.get(id(p), "")
-        if _is_ultramem_table(name, p):
+        if _is_ultramem_table(name, p) or (grad.is_sparse and name.endswith("values")):
             self._step_adamw_8bit(p, grad, eff_lr=self.lr * lr_scale, row_factor=True)
             return
         if not _is_muon_candidate(name, p):
-            self._step_adamw_8bit(p, grad, eff_lr=self.lr * lr_scale, row_factor=False)
+            is_hidden_matrix = (p.ndim == 2) and not any(
+                k in name for k in ("tok_emb", "lm_head", "ln", "norm", "head_gate", "ultramem", "dw_conv")
+            )
+            mup_mult = self.mup_width_scale if is_hidden_matrix else 1.0
+            self._step_adamw_8bit(p, grad, eff_lr=self.lr * mup_mult * lr_scale, row_factor=False)
             return
 
         pid = id(p)
         st = self.state.setdefault(pid, {"step": 0})
         st["step"] += 1
-        g = grad.float()
+        g = grad.to_dense().float() if grad.is_sparse else grad.float()
         if "buf_q" not in st:
             buf = torch.zeros_like(g)
         else:
-            buf = dequantize_blockwise_int8(st["buf_q"], st["buf_s"], p.shape, torch.float32)
+            buf = dequantize_blockwise_int8(st["buf_q"], st["buf_s"], p.shape, torch.float32, use_compile=self.use_compile)
 
         buf.mul_(self.momentum).add_(g)
-        st["buf_q"], st["buf_s"] = quantize_blockwise_int8(buf, self.block_size)
+        st["buf_q"], st["buf_s"] = quantize_blockwise_int8(buf, self.block_size, use_compile=self.use_compile)
 
         nesterov = g + self.momentum * buf
-        ortho = newton_schulz_5(nesterov, steps=5).float()
+        ortho = newton_schulz_5(nesterov, steps=5, use_compile=self.use_compile).float()
         aspect = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
         self._apply_update_to_param(p, ortho * aspect, eff_lr=self.muon_lr * lr_scale, wd=self.weight_decay)
 
@@ -233,6 +341,28 @@ class Muon8BitOptimizer:
                 if isinstance(val, torch.Tensor):
                     total += val.numel() * val.element_size()
         return total
+
+    def state_dict(self) -> dict:
+        named_state = {}
+        for name, p in self.named_params:
+            pid = id(p)
+            if pid in self.state:
+                named_state[name] = {
+                    k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v)
+                    for k, v in self.state[pid].items()
+                }
+        return {"global_step": self.global_step, "state": named_state}
+
+    def load_state_dict(self, payload: dict) -> None:
+        self.global_step = int(payload.get("global_step", 0))
+        named_state = payload.get("state", {})
+        self.state.clear()
+        for name, p in self.named_params:
+            if name in named_state:
+                self.state[id(p)] = {
+                    k: (v.to(device=p.device) if isinstance(v, torch.Tensor) else v)
+                    for k, v in named_state[name].items()
+                }
 
 
 class StandardAdamWWrapper:
@@ -257,9 +387,15 @@ class StandardAdamWWrapper:
                     total += val.numel() * val.element_size()
         return total
 
+    def state_dict(self) -> dict:
+        return self.opt.state_dict()
+
+    def load_state_dict(self, payload: dict) -> None:
+        self.opt.load_state_dict(payload)
+
 
 class LOMOFusedHookController:
-    """Fused Backward-Optimizer Hook (0 MB globale Gradienten)."""
+    """Fused Backward-Optimizer Hook (0 MB globale Gradienten, ohne CUDA-CPU-Sync pro Parameter)."""
 
     def __init__(self, optimizer: Muon8BitOptimizer, grad_accum_steps: int = 1, grad_clip: float = 1.0):
         self.optimizer = optimizer
@@ -269,7 +405,7 @@ class LOMOFusedHookController:
         self.current_lr_scale = 1.0
         self._accum_counts: dict[int, int] = {}
         self._handles: list = []
-        self.last_grad_norm_sq: float = 0.0
+        self.last_grad_norm_sq: torch.Tensor | None = None
         self._register_hooks()
 
     def _register_hooks(self) -> None:
@@ -287,15 +423,33 @@ class LOMOFusedHookController:
                     if self._accum_counts[param_id] < self.grad_accum_steps:
                         return
                     self._accum_counts[param_id] = 0
+                    # Hinweis: loss wird bereits in train.py durch grad_accum_steps geteilt!
                     g = p_inner.grad
-                    if self.grad_accum_steps > 1:
-                        g = g / float(self.grad_accum_steps)
-                    gnorm_sq = float(g.detach().float().pow(2).sum().item())
-                    self.last_grad_norm_sq += gnorm_sq
-                    if self.grad_clip > 0.0:
-                        gnorm = math.sqrt(gnorm_sq)
-                        if gnorm > self.grad_clip:
-                            g = g * (self.grad_clip / (gnorm + 1e-8))
+                    if self.last_grad_norm_sq is None or self.last_grad_norm_sq.device != g.device:
+                        self.last_grad_norm_sq = torch.zeros((), device=g.device, dtype=torch.float32)
+
+                    if g.is_sparse:
+                        g = g.coalesce()
+                        g_vals = g.values()
+                        gnorm_sq = torch.linalg.vector_norm(g_vals, dtype=torch.float32).square()
+                        self.last_grad_norm_sq.add_(gnorm_sq)
+                        if self.grad_clip > 0.0:
+                            scale = (self.grad_clip / (gnorm_sq.sqrt() + 1e-8)).clamp(max=1.0).to(g_vals.dtype)
+                            g = torch.sparse_coo_tensor(
+                                g.indices(),
+                                g_vals * scale,
+                                g.size(),
+                                device=g.device,
+                                dtype=g.dtype,
+                                check_invariants=False,
+                            )
+                    else:
+                        gnorm_sq = torch.linalg.vector_norm(g, dtype=torch.float32).square()
+                        self.last_grad_norm_sq.add_(gnorm_sq)
+                        if self.grad_clip > 0.0:
+                            scale = (self.grad_clip / (gnorm_sq.sqrt() + 1e-8)).clamp(max=1.0).to(g.dtype)
+                            g = g * scale
+
                     self.optimizer.step_single_param(param, g, lr_scale=self.current_lr_scale)
                     p_inner.grad = None
 
@@ -306,16 +460,51 @@ class LOMOFusedHookController:
     def begin_step(self, lr_scale: float) -> None:
         self.active = True
         self.current_lr_scale = lr_scale
-        self.last_grad_norm_sq = 0.0
+        for pid in self._accum_counts:
+            self._accum_counts[pid] = 0
+        if self.last_grad_norm_sq is not None:
+            self.last_grad_norm_sq.zero_()
 
     def end_step(self) -> float:
         self.active = False
-        return math.sqrt(self.last_grad_norm_sq)
+        self.optimizer.global_step += 1
+        if self.last_grad_norm_sq is None:
+            return 0.0
+        return math.sqrt(float(self.last_grad_norm_sq.item()))
 
     def remove(self) -> None:
         for h in self._handles:
             h.remove()
         self._handles.clear()
+
+
+@torch.no_grad()
+def clip_grad_norm_with_sparse(parameters: Iterable[nn.Parameter], max_norm: float) -> float:
+    """Global-Norm-Clipping, das auch uncoalesced COO-Gradienten (UltraMemV2) korrekt unterstützt."""
+    params_with_grad = [p for p in parameters if p.grad is not None]
+    if not params_with_grad:
+        return 0.0
+    device = params_with_grad[0].grad.device
+    total_sq = torch.zeros((), device=device, dtype=torch.float32)
+    for p in params_with_grad:
+        g = p.grad
+        if g.is_sparse:
+            g = g.coalesce()
+            p.grad = g
+            vals = g.values()
+        else:
+            vals = g
+        total_sq.add_(torch.linalg.vector_norm(vals, dtype=torch.float32).square())
+    total_norm = float(total_sq.sqrt().item())
+    if max_norm > 0.0 and total_norm > max_norm:
+        scale = max_norm / (total_norm + 1e-8)
+        for p in params_with_grad:
+            g = p.grad
+            if g.is_sparse:
+                g._values().mul_(scale)
+            else:
+                g.mul_(scale)
+    return total_norm
 
 
 class WSDScheduler:
@@ -348,19 +537,69 @@ class WSDScheduler:
         return self.min_lr_ratio + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + math.cos(math.pi * d_prog))
 
 
+def _copy_gpu_to_cpu_fp32_chunked(src: torch.Tensor, chunk_elems: int = 16_000_000) -> torch.Tensor:
+    """Kopiert erst BF16 -> CPU und konvertiert erst auf CPU nach FP32 (verhindert GPU-VRAM-Spikes)."""
+    if src.numel() <= chunk_elems or src.ndim == 0:
+        return src.detach().cpu().float()
+    out = torch.empty(src.shape, device="cpu", dtype=torch.float32)
+    row_elems = max(1, math.prod(src.shape[1:]))
+    rows_per_chunk = max(1, chunk_elems // row_elems)
+    for start in range(0, src.shape[0], rows_per_chunk):
+        end = min(start + rows_per_chunk, src.shape[0])
+        out[start:end].copy_(src[start:end].detach().cpu())
+    return out
+
+
+def _ema_update_cpu_chunked(shadow: torch.Tensor, src: torch.Tensor, decay: float, chunk_elems: int = 16_000_000) -> None:
+    """Aktualisiert CPU-FP32-EMA ohne GPU-FP32-Kopie (halber PCIe-Traffic)."""
+    if src.numel() <= chunk_elems or src.ndim == 0:
+        src_cpu = src.detach().cpu().float()
+        shadow.mul_(decay).add_(src_cpu, alpha=1.0 - decay)
+        return
+    row_elems = max(1, math.prod(src.shape[1:]))
+    rows_per_chunk = max(1, chunk_elems // row_elems)
+    for start in range(0, src.shape[0], rows_per_chunk):
+        end = min(start + rows_per_chunk, src.shape[0])
+        s_cpu = src[start:end].detach().cpu().float()
+        shadow[start:end].mul_(decay).add_(s_cpu, alpha=1.0 - decay)
+
+
+def _copy_cpu_to_param_chunked(dst: torch.Tensor, src_cpu: torch.Tensor, chunk_elems: int = 16_000_000) -> None:
+    if dst.numel() <= chunk_elems or dst.ndim == 0:
+        dst.copy_(src_cpu.to(device=dst.device, dtype=dst.dtype))
+        return
+    row_elems = max(1, math.prod(dst.shape[1:]))
+    rows_per_chunk = max(1, chunk_elems // row_elems)
+    for start in range(0, dst.shape[0], rows_per_chunk):
+        end = min(start + rows_per_chunk, dst.shape[0])
+        dst[start:end].copy_(src_cpu[start:end].to(dtype=dst.dtype).to(device=dst.device))
+
+
 class ModelEMA:
     """CPU-offloaded FP32 EMA-Shadow-Weights (0 MB GPU-VRAM-Overhead)."""
 
-    def __init__(self, model: nn.Module, decay: float = 0.995, offload_to_cpu: bool = True, update_every: int = 10):
+    def __init__(
+        self,
+        model: nn.Module,
+        decay: float = 0.995,
+        offload_to_cpu: bool = True,
+        update_every: int = 10,
+        skip_ultramem: bool = True,
+    ):
         self.decay = decay
         self.offload_to_cpu = offload_to_cpu
         self.update_every = max(1, int(update_every))
+        self.skip_ultramem = skip_ultramem
         self._calls = 0
         self.shadow: dict[str, torch.Tensor] = {}
         for name, p in model.named_parameters():
             if p.requires_grad:
-                t = p.detach().float().clone()
-                self.shadow[name] = t.cpu() if offload_to_cpu else t
+                if skip_ultramem and _is_ultramem_table(name, p):
+                    continue
+                if offload_to_cpu:
+                    self.shadow[name] = _copy_gpu_to_cpu_fp32_chunked(p)
+                else:
+                    self.shadow[name] = p.detach().float().clone()
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
@@ -371,23 +610,41 @@ class ModelEMA:
         for name, p in model.named_parameters():
             if name not in self.shadow:
                 continue
-            src = p.detach().float().cpu() if self.offload_to_cpu else p.detach().float()
-            self.shadow[name].mul_(d).add_(src, alpha=1.0 - d)
+            if self.offload_to_cpu:
+                _ema_update_cpu_chunked(self.shadow[name], p, d)
+            else:
+                self.shadow[name].mul_(d).add_(p.detach().float(), alpha=1.0 - d)
 
     @torch.no_grad()
     def apply_to(self, model: nn.Module) -> dict[str, torch.Tensor]:
         backup: dict[str, torch.Tensor] = {}
         for name, p in model.named_parameters():
             if name in self.shadow:
-                backup[name] = p.detach().clone()
-                p.data.copy_(self.shadow[name].to(device=p.device, dtype=p.dtype))
+                backup[name] = p.detach().cpu().clone() if self.offload_to_cpu else p.detach().clone()
+                if self.offload_to_cpu:
+                    _copy_cpu_to_param_chunked(p.data, self.shadow[name])
+                else:
+                    p.data.copy_(self.shadow[name].to(device=p.device, dtype=p.dtype))
         return backup
 
     @torch.no_grad()
     def restore(self, model: nn.Module, backup: dict[str, torch.Tensor]) -> None:
         for name, p in model.named_parameters():
             if name in backup:
-                p.data.copy_(backup[name])
+                if self.offload_to_cpu:
+                    _copy_cpu_to_param_chunked(p.data, backup[name])
+                else:
+                    p.data.copy_(backup[name])
+
+    def state_dict(self) -> dict:
+        return {"calls": self._calls, "shadow": self.shadow}
+
+    def load_state_dict(self, payload: dict) -> None:
+        self._calls = int(payload.get("calls", 0))
+        loaded = payload.get("shadow", {})
+        for name, t in loaded.items():
+            if name in self.shadow:
+                self.shadow[name].copy_(t.to(device=self.shadow[name].device, dtype=self.shadow[name].dtype))
 
 
 def build_optimizer(model: nn.Module, cfg) -> tuple[object, LOMOFusedHookController | None]:
@@ -397,12 +654,15 @@ def build_optimizer(model: nn.Module, cfg) -> tuple[object, LOMOFusedHookControl
     if cfg.optimizer_type == "adamw":
         return StandardAdamWWrapper(named, lr=cfg.lr, weight_decay=cfg.weight_decay), None
 
+    mup_scale = (float(cfg.mup_base_width) / float(cfg.d_model)) if getattr(cfg, "use_mup", False) else 1.0
     opt = Muon8BitOptimizer(
         named,
         lr=cfg.lr,
         muon_lr=cfg.muon_lr,
         weight_decay=cfg.weight_decay,
         pure_bf16_sr=pure_sr,
+        use_compile=cfg.hardware.use_compile,
+        mup_width_scale=mup_scale,
     )
     lomo = (
         LOMOFusedHookController(opt, grad_accum_steps=cfg.grad_accum_steps, grad_clip=cfg.grad_clip)

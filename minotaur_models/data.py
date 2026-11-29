@@ -11,13 +11,17 @@ import numpy as np
 import torch
 
 
-class GPT2TokenizerWrapper:
-    def __init__(self):
+class HFTokenizerWrapper:
+    """Generischer HuggingFace-Tokenizer-Wrapper (Standard: 'gpt2', für Modell A z. B. 'Qwen/Qwen3.5-9B')."""
+
+    def __init__(self, model_name: str = "gpt2"):
         from transformers import AutoTokenizer
 
-        self.tok = AutoTokenizer.from_pretrained("gpt2")
+        self.name = model_name
+        self.safe_name = "gpt2" if model_name == "gpt2" else model_name.replace("/", "_")
+        self.tok = AutoTokenizer.from_pretrained(model_name)
         self.eos_token_id = int(self.tok.eos_token_id if self.tok.eos_token_id is not None else 50256)
-        self.vocab_size = len(self.tok)
+        self.vocab_size = max(len(self.tok), int(getattr(self.tok, "vocab_size", 0)))
 
     def encode(self, text: str) -> list[int]:
         return self.tok.encode(text, add_special_tokens=False)
@@ -29,17 +33,24 @@ class GPT2TokenizerWrapper:
         return self.tok.decode(ids)
 
 
+class GPT2TokenizerWrapper(HFTokenizerWrapper):
+    def __init__(self):
+        super().__init__("gpt2")
+
+
 def _iter_texts(preset: str, split: str = "train", max_docs: int = 500_000, logger=print) -> Iterator[str]:
     if preset == "fineweb_edu":
         try:
             from datasets import load_dataset
 
             ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
-            skipped = 0 if split == "train" else 20_000
+            # Val strikt am Anfang (0..20k), Train erst dahinter (>=25k) -> kein Train/Val Data Leakage
+            skipped = 0 if split == "val" else 25_000
+            doc_limit = min(max_docs, 20_000) if split == "val" else max_docs
             for idx, row in enumerate(ds):
                 if idx < skipped:
                     continue
-                if idx >= skipped + max_docs:
+                if idx >= skipped + doc_limit:
                     break
                 txt = row.get("text", "")
                 if txt:
@@ -70,13 +81,13 @@ def _iter_texts(preset: str, split: str = "train", max_docs: int = 500_000, logg
 
 def prepare_or_load_corpus(
     preset: str,
-    tokenizer: GPT2TokenizerWrapper,
+    tokenizer: HFTokenizerWrapper,
     cache_dir: Path,
     train_tokens: int = 50_000_000,
     val_tokens: int = 2_000_000,
     logger=print,
 ) -> dict:
-    tag = f"{preset}_gpt2_{tokenizer.vocab_size}_{train_tokens}_{val_tokens}"
+    tag = f"{preset}_{tokenizer.safe_name}_{tokenizer.vocab_size}_{train_tokens}_{val_tokens}"
     out_dir = cache_dir / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_path = out_dir / "meta.json"
@@ -135,12 +146,26 @@ class PackedDataset:
     def __len__(self) -> int:
         return self.n_chunks
 
-    def sample_batch(self, batch_size: int, seq_len: int, rng: random.Random, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    def sample_batch(
+        self,
+        batch_size: int,
+        seq_len: int,
+        rng: random.Random,
+        device: torch.device,
+        max_chunk_idx: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
         max_start = max(1, len(self.data) - seq_len - 1)
-        indices = [rng.randrange(self.n_chunks) for _ in range(batch_size)]
+        if max_chunk_idx is not None:
+            limit = max(1, min(self.n_chunks, int(max_chunk_idx)))
+            stride = self.seq_len
+        else:
+            limit = max(1, (len(self.data) - 1) // seq_len)
+            stride = seq_len
+
+        indices = [rng.randrange(limit) for _ in range(batch_size)]
         xs, ys, docs = [], [], []
         for idx in indices:
-            start = min(idx * self.seq_len, max_start)
+            start = min(idx * stride, max_start)
             chunk = np.asarray(self.data[start : start + seq_len + 1], dtype=np.int64)
             x = torch.from_numpy(chunk[:-1].copy())
             y = torch.from_numpy(chunk[1:].copy())
@@ -149,17 +174,32 @@ class PackedDataset:
             xs.append(x)
             ys.append(y)
             docs.append(d)
-        return (
-            torch.stack(xs).to(device, non_blocking=True),
-            torch.stack(ys).to(device, non_blocking=True),
-            torch.stack(docs).to(device, non_blocking=True),
-            indices,
-        )
+        bx, by, bd = torch.stack(xs), torch.stack(ys), torch.stack(docs)
+        if device.type == "cuda":
+            return (
+                bx.pin_memory().to(device, non_blocking=True),
+                by.pin_memory().to(device, non_blocking=True),
+                bd.pin_memory().to(device, non_blocking=True),
+                indices,
+            )
+        return bx.to(device), by.to(device), bd.to(device), indices
 
 
 class OfflineTopKDistillCache:
 
-    def __init__(self, teacher_name: str, dataset: PackedDataset, cache_dir: Path, top_k: int = 16, max_chunks: int = 1024, device: str = "cuda", logger=print):
+    def __init__(
+        self,
+        teacher_name: str,
+        dataset: PackedDataset,
+        cache_dir: Path,
+        top_k: int = 16,
+        max_chunks: int = 1024,
+        device: str = "cuda",
+        logger=print,
+        student_tokenizer: HFTokenizerWrapper | None = None,
+        batch_size: int = 4,
+        load_in_4bit: bool = True,
+    ):
         self.top_k = top_k
         self.max_chunks = min(max_chunks, len(dataset))
         safe = teacher_name.replace("/", "_")
@@ -168,22 +208,62 @@ class OfflineTopKDistillCache:
         self.ids_path = out / "top_ids.dat"
         self.lps_path = out / "top_lps.dat"
 
+        if student_tokenizer is not None:
+            from transformers import AutoTokenizer
+
+            t_tok = AutoTokenizer.from_pretrained(teacher_name)
+            t_vocab = max(len(t_tok), int(getattr(t_tok, "vocab_size", 0)))
+            probe = "The quick brown fox"
+            s_ids = student_tokenizer.encode(probe)
+            t_ids = t_tok.encode(probe, add_special_tokens=False)
+            if t_vocab != student_tokenizer.vocab_size or t_ids != s_ids:
+                raise ValueError(
+                    f"Teacher-Tokenizer '{teacher_name}' (vocab={t_vocab}, probe={t_ids}) ist inkompatibel mit "
+                    f"Student-Tokenizer '{student_tokenizer.name}' (vocab={student_tokenizer.vocab_size}, probe={s_ids})!"
+                )
+
         shape = (self.max_chunks, dataset.seq_len, top_k)
         if not (self.ids_path.exists() and self.lps_path.exists()):
-            logger(f"[Distill] Erstelle Offline Top-{top_k} Cache von '{teacher_name}' ({self.max_chunks} Chunks)...")
+            logger(f"[Distill] Erstelle Offline Top-{top_k} Cache von '{teacher_name}' ({self.max_chunks} Chunks, bs={batch_size}, 4bit={load_in_4bit})...")
             from transformers import AutoModelForCausalLM
 
-            t_model = AutoModelForCausalLM.from_pretrained(teacher_name, torch_dtype=torch.bfloat16).to(device).eval()
+            if load_in_4bit and str(device).startswith("cuda"):
+                try:
+                    import accelerate  # noqa: F401
+                    import bitsandbytes  # noqa: F401
+                    from transformers import BitsAndBytesConfig
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"4-Bit-Laden für Teacher '{teacher_name}' auf RTX 4060 Ti erfordert 'bitsandbytes' und 'accelerate': "
+                        "pip install bitsandbytes accelerate (oder --distill-no-4bit auf H100/kleinen Modellen)."
+                    ) from exc
+                q_cfg = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_compute_dtype=torch.bfloat16,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                )
+                t_model = AutoModelForCausalLM.from_pretrained(teacher_name, quantization_config=q_cfg, device_map="auto").eval()
+            else:
+                t_model = AutoModelForCausalLM.from_pretrained(teacher_name, torch_dtype=torch.bfloat16).to(device).eval()
+
             mm_ids = np.memmap(self.ids_path, dtype=np.int32, mode="w+", shape=shape)
             mm_lps = np.memmap(self.lps_path, dtype=np.float16, mode="w+", shape=shape)
+            bs = max(1, int(batch_size))
             with torch.no_grad():
-                for i in range(self.max_chunks):
-                    start = i * dataset.seq_len
-                    x = torch.from_numpy(np.asarray(dataset.data[start : start + dataset.seq_len], dtype=np.int64)).unsqueeze(0).to(device)
-                    logits = t_model(x).logits[0].float()
+                for i0 in range(0, self.max_chunks, bs):
+                    i1 = min(i0 + bs, self.max_chunks)
+                    batch_x = [
+                        np.asarray(dataset.data[idx * dataset.seq_len : (idx + 1) * dataset.seq_len], dtype=np.int64)
+                        for idx in range(i0, i1)
+                    ]
+                    x = torch.from_numpy(np.stack(batch_x, axis=0)).to(device)
+                    logits = t_model(x).logits.float()
                     tv, ti = torch.topk(logits, k=top_k, dim=-1)
-                    mm_ids[i] = ti.cpu().numpy().astype(np.int32)
-                    mm_lps[i] = tv.cpu().numpy().astype(np.float16)
+                    mm_ids[i0:i1] = ti.cpu().numpy().astype(np.int32)
+                    mm_lps[i0:i1] = tv.cpu().numpy().astype(np.float16)
+                    if i0 == 0 or (i1 % 64 == 0) or i1 == self.max_chunks:
+                        logger(f"[Distill] Pre-Processing {i1}/{self.max_chunks} Chunks...")
             mm_ids.flush()
             mm_lps.flush()
             del t_model
@@ -193,7 +273,21 @@ class OfflineTopKDistillCache:
         self.mm_lps = np.memmap(self.lps_path, dtype=np.float16, mode="r", shape=shape)
 
     def get_batch(self, indices: list[int], seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        mapped = [i % self.max_chunks for i in indices]
-        ids = torch.from_numpy(np.asarray(self.mm_ids[mapped, :seq_len, :], dtype=np.int64)).to(device, non_blocking=True)
-        lps = torch.from_numpy(np.asarray(self.mm_lps[mapped, :seq_len, :], dtype=np.float16)).to(device, non_blocking=True)
-        return ids, lps
+        if any(i < 0 or i >= self.max_chunks for i in indices):
+            raise ValueError(
+                f"OfflineTopKDistillCache Index out of bounds (erhalten {indices}, erlaubt [0, {self.max_chunks})). "
+                "Bitte max_chunk_idx beim Sampling begrenzen oder --distill-max-chunks erhöhen."
+            )
+        ids = torch.from_numpy(np.asarray(self.mm_ids[indices, :seq_len, :], dtype=np.int64))
+        lps = torch.from_numpy(np.asarray(self.mm_lps[indices, :seq_len, :], dtype=np.float16))
+        if device.type == "cuda":
+            return ids.pin_memory().to(device, non_blocking=True), lps.pin_memory().to(device, non_blocking=True)
+        return ids.to(device), lps.to(device)
+
+    def get_batch_optional(
+        self, indices: list[int], seq_len: int, device: torch.device
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Liefert Top-K Logits wenn alle Batch-Chunks im Cache sind, sonst (None, None) für reines CE."""
+        if any(i < 0 or i >= self.max_chunks for i in indices):
+            return None, None
+        return self.get_batch(indices, seq_len, device)

@@ -40,7 +40,7 @@ flowchart TD
     GLOB --> R1
     R1 --> LN2["RMSNorm"]
     LN2 --> MLP["CoLA ReLU2 MLP (Low-Rank Bottleneck)"]
-    LN2 -.->|"Nur Layer 1 (1:4)"| MEM["UltraMemV2 PKM (2 Tabellen, Top-16, Zero-Init Out)"]
+    LN2 -.->|"Mittlere Layer nach Global-Attn (1:4)"| MEM["UltraMemV2 PKM (2x1 Tabelle, Top-16, Zero-Init Out)"]
     MLP --> R2["Residual + h"]
     MEM -.-> R2
     R2 --> OUT["Output (B, T, d_model)"]
