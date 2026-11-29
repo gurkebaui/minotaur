@@ -1,4 +1,4 @@
-"""Modell A: 3B-fähiger Transformer (Externe Modelle erlaubt: Warm-Start, Pruning/Cloning & Offline Top-K Distillation)."""
+
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from minotaur_models.losses import cut_cross_entropy_loss
 
 
 def _adapt_tensor_2d(src: torch.Tensor, dst_shape: tuple[int, int]) -> torch.Tensor:
-    """Passt 2D-Gewichte per HyperCloning (Expansion) oder Minitron-Slicing (Pruning) an."""
+
     dst_out, dst_in = dst_shape
     src_out, src_in = src.shape
     if dst_out == src_out and dst_in == src_in:
@@ -24,7 +24,7 @@ def _adapt_tensor_2d(src: torch.Tensor, dst_shape: tuple[int, int]) -> torch.Ten
         rep_in = math.ceil(dst_in / src_in)
         tiled = src.repeat(rep_out, rep_in)[:dst_out, :dst_in]
         return tiled * (float(src_in) / float(dst_in))
-    # Minitron-Style Width-Pruning (Top-Slice mit Varianz-Reskalierung)
+        
     sliced = src[: min(src_out, dst_out), : min(src_in, dst_in)]
     if sliced.shape != dst_shape:
         out = torch.zeros(dst_shape, dtype=src.dtype, device=src.device)
@@ -41,8 +41,7 @@ def _adapt_tensor_1d(src: torch.Tensor, dst_len: int) -> torch.Tensor:
     return src[:dst_len]
 
 
-class MinotaurModelA(MinotaurBackbone):
-    """Modell A: CoLA + LFM3 Tri-Hybrid + UltraMemV2 + Warm-Start + Offline Top-K Distillation."""
+class MinotaurModelA(MinotaurBackbone): # assembled by gemini, i know i use it a lot but it codes better than me :(
 
     def __init__(self, cfg: ModelAConfig):
         super().__init__(cfg, zero_init_ultramem=cfg.sparse_upcycle_ultramem)
@@ -68,7 +67,6 @@ class MinotaurModelA(MinotaurBackbone):
 
     @torch.no_grad()
     def warm_start_from_checkpoint(self, ckpt_path: str, mode: str = "auto") -> dict[str, int]:
-        """Übernimmt Gewichte aus einem kleineren/größeren Checkpoint (Cloning, Pruning oder Exakt)."""
         payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         src_sd: dict[str, torch.Tensor] = payload.get("model_state", payload)
         dst_sd = self.state_dict()
@@ -137,8 +135,7 @@ class MinotaurModelA(MinotaurBackbone):
         return {"copied": copied, "adapted": adapted, "skipped": skipped}
 
     @torch.no_grad()
-    def warm_start_from_hf(self, hf_model_name_or_path: str) -> dict[str, Any]:
-        """Optionaler Warm-Start aus einem externen HuggingFace CausalLM (Embeddings & kompatible Norms)."""
+    def warm_start_from_hf(self, hf_model_name_or_path: str) -> dict[str, Any]: #this allows us to import weights from other models
         from transformers import AutoModelForCausalLM
 
         hf_model = AutoModelForCausalLM.from_pretrained(hf_model_name_or_path, torch_dtype=torch.bfloat16)

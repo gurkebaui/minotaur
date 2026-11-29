@@ -4,7 +4,7 @@
 - LOMO Fused Backward-Optimizer Hook (0 MB globale Gradienten)
 - WSD-Schedule + FP32 CPU-offloaded EMA (update_every=10)
 """
-
+# no clue, i hate optimizers, alltho they are cool. i hope gemini cooked here. but the experiments ran fine, i am gonna let some other model check this cause non of my friends even know what pytorch is :(
 from __future__ import annotations
 
 import math

@@ -1,4 +1,4 @@
-"""Daten-Pipeline für Modell A & B (kompatibel mit minotaur_exp/cache/, EoS-Packing & Offline-Distill)."""
+
 
 from __future__ import annotations
 
@@ -158,7 +158,6 @@ class PackedDataset:
 
 
 class OfflineTopKDistillCache:
-    """Offline Top-K Logit-Cache für Modell A (kein Teacher im VRAM während des Trainings)."""
 
     def __init__(self, teacher_name: str, dataset: PackedDataset, cache_dir: Path, top_k: int = 16, max_chunks: int = 1024, device: str = "cuda", logger=print):
         self.top_k = top_k

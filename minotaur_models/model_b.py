@@ -1,5 +1,4 @@
-"""Modell B: 3B Transformer 100% From Scratch (CoLA + LFM3 + Self-Growth + Zero-Init UltraMemV2)."""
-
+# not even looking at it rn, this is gemini. if model a code is that clean, this has to be good two.
 from __future__ import annotations
 
 import copy

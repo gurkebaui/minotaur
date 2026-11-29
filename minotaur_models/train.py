@@ -1,4 +1,4 @@
-"""Produktions-Trainer für Modell A (External Allowed) & Modell B (100% From Scratch)."""
+
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def _evaluate(model, val_ds: PackedDataset, bytes_per_token: float, seq_len: int
     return mean_loss, mean_loss / (max(1e-6, bytes_per_token) * math.log(2.0))
 
 
-def main() -> int:
+def main() -> int: # holy flagging, why do ai models love this so much? i like my configs more tbh
     p = argparse.ArgumentParser(description="Minotaur Modell A / Modell B Trainer")
     p.add_argument("--model", choices=["a", "b"], required=True, help="a = Modell A (External Allowed), b = Modell B (100%% From Scratch)")
     p.add_argument("--scale", choices=["test_small", "mid_500m", "target_3b"], default="test_small")
@@ -132,7 +132,7 @@ def main() -> int:
             cfg.teacher_model_name, train_ds, Path(args.cache_dir), top_k=cfg.distill_top_k, device=str(device), logger=log
         )
 
-    # Modell-Initialisierung
+    # Model initialization
     is_growth = isinstance(cfg, ModelBConfig) and cfg.use_self_growth
     if isinstance(cfg, ModelAConfig):
         raw_model = MinotaurModelA(cfg)

@@ -1,7 +1,4 @@
-"""Gemeinsame Produktions-Bausteine für Modell A & Modell B:
-RMSNorm, Partial RoPE, CoLALinear, ReLU2MLP, LFM3 DoubleGatedShortConv (k=7),
-HybridAttention (GQA/MLA + Head-Wise Gating + SWA), UltraMemV2Layer, MinotaurBackbone.
-"""
+
 
 from __future__ import annotations
 
@@ -27,11 +24,10 @@ except Exception:
 
 
 def _round_up_16(x: int) -> int:
-    return max(16, ((x + 15) // 16) * 16)
+    return max(16, ((x + 15) // 16) * 16) # we round cause i not rich enough for fp32 :(
 
 
-class RMSNorm(nn.Module):
-    """RMSNorm mit automatischem Liger / F.rms_norm Dispatch."""
+class RMSNorm(nn.Module): # it is rms norm, what else to say (but it is fast cause gemini did magic (kernels))
 
     def __init__(self, dim: int, eps: float = 1e-6, use_fused: bool = True):
         super().__init__()
@@ -52,8 +48,7 @@ class RMSNorm(nn.Module):
         return (normed * self.weight.float()).to(x.dtype)
 
 
-class RotaryEmbedding(nn.Module):
-    """Rotary Position Embedding mit Partial-RoPE-Support (LFM3)."""
+class RotaryEmbedding(nn.Module): # advanced RoPE cause lfm showed how to do it (thanks mr lfm)
 
     def __init__(self, head_dim: int, max_seq_len: int = 2048, base: float = 10000.0, partial_frac: float = 0.5):
         super().__init__()
@@ -88,8 +83,7 @@ class RotaryEmbedding(nn.Module):
         return out_rot if x_pass.shape[-1] == 0 else torch.cat((out_rot, x_pass), dim=-1)
 
 
-class CoLALinear(nn.Module):
-    """CoLA Low-Rank Activation Bottleneck: up(silu(down(x)))."""
+class CoLALinear(nn.Module): # now this is cool, we basically using LoRA but cause i am cheap, i am not fine tuning i am pre training using LoRA (kinda)
 
     def __init__(self, in_features: int, out_features: int, rank: int):
         super().__init__()
@@ -103,23 +97,22 @@ class CoLALinear(nn.Module):
         return self.up(F.silu(self.down(x)))
 
 
-class ReLU2MLP(nn.Module):
-    """FFN mit ReLU² oder SwiGLU und optionalem CoLA-Low-Rank-Bottleneck."""
+class ReLU2MLP(nn.Module):  # relu^2 is cool (i think)
 
     def __init__(self, d_model: int, mlp_dim: int, activation: str = "relu2", use_cola: bool = True, cola_rank_ratio: float = 0.25):
         super().__init__()
         self.activation = activation
         self.use_cola = use_cola
-        if use_cola:
+        if use_cola: # only if we cola
             rank = _round_up_16(int(d_model * cola_rank_ratio))
             self.w_in = CoLALinear(d_model, mlp_dim // 2, rank=rank)
             self.w_out = CoLALinear(mlp_dim // 2, d_model, rank=rank)
             self.w_gate = None
-        elif activation == "swiglu":
+        elif activation == "swiglu": # swiglu
             self.w_in = nn.Linear(d_model, mlp_dim, bias=False)
             self.w_gate = nn.Linear(d_model, mlp_dim, bias=False)
             self.w_out = nn.Linear(mlp_dim, d_model, bias=False)
-        else:
+        else: # not swiglu and not relu^2
             self.w_in = nn.Linear(d_model, mlp_dim, bias=False)
             self.w_gate = None
             self.w_out = nn.Linear(mlp_dim, d_model, bias=False)
@@ -134,9 +127,7 @@ class ReLU2MLP(nn.Module):
         return self.w_out(F.relu(self.w_in(x)).pow(2))
 
 
-class DoubleGatedShortConv(nn.Module):
-    """LFM3 Double-Gated Short Conv (k=7) ohne Graph-Break + O(1) Ringbuffer-Decode."""
-
+class DoubleGatedShortConv(nn.Module):  # straight from lfm, great and i like it :)
     def __init__(self, d_model: int, kernel_size: int = 7, linear_factory: Callable[[int, int], nn.Module] | None = None):
         super().__init__()
         self.d_model = d_model
@@ -152,7 +143,7 @@ class DoubleGatedShortConv(nn.Module):
         u = (torch.sigmoid(b_gate) * x_v).transpose(1, 2)
         u_pad = F.pad(u, (self.kernel_size - 1, 0))
         if doc_ids is not None:
-            # Verzweigungslose EoS-Maskierung (kein CUDA-CPU-Sync unter torch.compile)
+            # Verzweigungslose EoS-Maskierung (kein CUDA-CPU-Sync unter torch.compile) # this is gemini magic ngl
             u_win = u_pad.unfold(dimension=-1, size=self.kernel_size, step=1)
             doc_pad = F.pad(doc_ids, (self.kernel_size - 1, 0), value=-1)
             doc_win = doc_pad.unfold(dimension=-1, size=self.kernel_size, step=1)
@@ -165,8 +156,7 @@ class DoubleGatedShortConv(nn.Module):
         return self.out_proj(y)
 
 
-class HybridAttention(nn.Module):
-    """LFM3 Hybrid Attention: GQA/MLA + QK-Norm + Head-Wise Gating + SWA + EoS-Masking."""
+class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa and 25% Global (just like lfm3) (remind me to cite them)
 
     def __init__(
         self,
@@ -271,8 +261,7 @@ class HybridAttention(nn.Module):
         return self.out_proj(attn_out.reshape(B, T, self.n_heads * self.head_dim))
 
 
-class UltraMemV2Layer(nn.Module):
-    """Product-Key Memory (PKM) Layer zur Parameter/FLOP-Entkopplung (~1:4 Backbone:Memory)."""
+class UltraMemV2Layer(nn.Module): #this is gemini implimentign MoME, i got no clue how it exactly works but gemini does so it is fine
 
     def __init__(
         self,
@@ -329,7 +318,6 @@ class UltraMemV2Layer(nn.Module):
 
 
 class MinotaurBlock(nn.Module):
-    """Einheitlicher LFM3-CoLA Block (+ optionales UltraMemV2 & Selective Checkpointing)."""
 
     def __init__(self, cfg: BaseMinotaurConfig, mixer_type: str, has_ultramem: bool = False, zero_init_ultramem: bool = False):
         super().__init__()
@@ -404,7 +392,6 @@ def _choose_mixer(layer_idx: int, cfg: BaseMinotaurConfig) -> str:
 
 
 class MinotaurBackbone(nn.Module):
-    """Gemeinsamer Produktions-Backbone für Modell A & Modell B."""
 
     def __init__(self, cfg: BaseMinotaurConfig, zero_init_ultramem: bool = False):
         super().__init__()

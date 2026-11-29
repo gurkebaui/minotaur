@@ -1,5 +1,3 @@
-"""Speichereffiziente Losses ohne (N x V)-Materialisierung (Chunked Cut Cross-Entropy + Top-K KL)."""
-
 from __future__ import annotations
 
 import torch
@@ -7,7 +5,6 @@ import torch.nn.functional as F
 
 
 class _ChunkedCutCrossEntropyFn(torch.autograd.Function):
-    """Berechnet Cross-Entropy + Backward chunkweise über Tokens, spart ~1.5-24 GB VRAM."""
 
     @staticmethod
     def forward(
