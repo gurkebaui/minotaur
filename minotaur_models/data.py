@@ -38,7 +38,7 @@ class GPT2TokenizerWrapper(HFTokenizerWrapper):
         super().__init__("gpt2")
 
 
-def _iter_texts(preset: str, split: str = "train", max_docs: int = 500_000, logger=print) -> Iterator[str]:
+def _iter_texts(preset: str, split: str = "train", max_docs: int | None = None, logger=print) -> Iterator[str]:
     if preset == "fineweb_edu":
         try:
             from datasets import load_dataset
@@ -46,11 +46,11 @@ def _iter_texts(preset: str, split: str = "train", max_docs: int = 500_000, logg
             ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
             # Val strikt am Anfang (0..20k), Train erst dahinter (>=25k) -> kein Train/Val Data Leakage
             skipped = 0 if split == "val" else 25_000
-            doc_limit = min(max_docs, 20_000) if split == "val" else max_docs
+            doc_limit = (20_000 if max_docs is None else min(max_docs, 20_000)) if split == "val" else max_docs
             for idx, row in enumerate(ds):
                 if idx < skipped:
                     continue
-                if idx >= skipped + doc_limit:
+                if doc_limit is not None and idx >= skipped + doc_limit:
                     break
                 txt = row.get("text", "")
                 if txt:
@@ -66,7 +66,7 @@ def _iter_texts(preset: str, split: str = "train", max_docs: int = 500_000, logg
         hf_split = "validation" if split == "val" else "train"
         ds = load_dataset("roneneldan/TinyStories", split=hf_split)
         for idx, row in enumerate(ds):
-            if idx >= max_docs:
+            if max_docs is not None and idx >= max_docs:
                 break
             txt = row.get("text", "")
             if txt:
@@ -75,7 +75,8 @@ def _iter_texts(preset: str, split: str = "train", max_docs: int = 500_000, logg
 
     rng = random.Random(42 if split == "train" else 1337)
     vocab = ["minotaur", "transformer", "memory", "kernel", "latency", "python", "matrix", "token", "layer", "scale"]
-    for _ in range(min(max_docs, 20_000)):
+    n_syn = min(max_docs, 100_000) if max_docs is not None else 100_000
+    for _ in range(n_syn):
         yield " ".join(rng.choice(vocab) for _ in range(48)) + "\n"
 
 
@@ -99,13 +100,17 @@ def prepare_or_load_corpus(
         logger(f"[Data] Cache geladen '{tag}' (bytes/token={meta['bytes_per_token']:.3f})")
         return {"train_bin": train_bin, "val_bin": val_bin, **meta}
 
-    logger(f"[Data] Baue Korpus-Cache '{tag}'...")
+    logger(f"[Data] Baue Korpus-Cache '{tag}' (train={train_tokens/1e6:.1f}M, val={val_tokens/1e6:.1f}M Tokens)...")
 
     def _fill(split: str, target_toks: int, dst_path: Path) -> tuple[int, int]:
+        import time
+
         mm = np.memmap(dst_path, dtype=np.uint32, mode="w+", shape=(target_toks,))
         idx, total_bytes = 0, 0
+        next_log = max(1, min(target_toks // 10, 25_000_000))
+        t0 = time.perf_counter()
         batch: list[str] = []
-        for txt in _iter_texts(preset, split=split, logger=logger):
+        for txt in _iter_texts(preset, split=split, max_docs=None, logger=logger):
             batch.append(txt)
             if len(batch) < 256:
                 continue
@@ -118,6 +123,12 @@ def prepare_or_load_corpus(
                     mm[idx : idx + n] = np.asarray(ids[:n], dtype=np.uint32)
                     idx += n
                     total_bytes += len(t_str.encode("utf-8"))
+                if idx >= next_log and idx < target_toks:
+                    dt = max(1e-3, time.perf_counter() - t0)
+                    rate = idx / dt
+                    eta = (target_toks - idx) / max(1.0, rate)
+                    logger(f"[Data:{split}] {idx/1e6:.1f}M / {target_toks/1e6:.1f}M Tokens ({100.0*idx/target_toks:.0f}%, ETA {eta/60:.1f} min)")
+                    next_log += max(1, min(target_toks // 10, 25_000_000))
                 if idx >= target_toks:
                     break
             batch.clear()

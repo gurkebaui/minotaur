@@ -40,8 +40,21 @@ Optional mit Warm-Start & Offline Top-16 Distillation:
 
 ### Run 2 (Looped Reasoning: Loop-Upcycling aus Run 1 oder From Scratch)
 ```bash
-# Verlustfreies Loop-Upcycling aus einem fertigen Modell-B- oder Modell-A-Checkpoint:
+# Verlustfreies Loop-Upcycling aus einem fertigen Modell-B- oder Modell-A-Checkpoint
+# (sanfte 0.25x Backbone-LR + 5.0x Loop-Adapter-LR):
 /home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/train.py \
-  --model run2 --scale test_small --upcycle-from minotaur_models/runs/<run_dir>/checkpoint_final.pt \
-  --dataset fineweb_edu --max-minutes 30 --tag run2_upcycle_test
+  --model run2 --scale target_3b --upcycle-from minotaur_models/runs/<run_dir>/checkpoint_final.pt \
+  --dataset fineweb_edu --train-tokens 500000000 --max-minutes 720 --tag run2_upcycle
+```
+
+### Großes Datenvolumen vorab laden (z. B. 500M oder 1B Tokens für 4–7 Tage)
+```bash
+/home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/train.py \
+  --model b --scale target_3b --dataset fineweb_edu --train-tokens 500000000 --prepare-data-only
+```
+
+### Interaktives Testen / Streaming-Chat
+```bash
+/home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/chat.py \
+  --checkpoint minotaur_models/runs/<run_dir>/checkpoint_final.pt
 ```

@@ -114,6 +114,13 @@ def _is_ultramem_table(name: str, param: nn.Parameter) -> bool:
     return "ultramem" in name and "values" in name and param.ndim == 2
 
 
+def _is_loop_adapter(name: str) -> bool:
+    return any(
+        k in name
+        for k in ("loop_gate", "inject_gate", "yoco_gate", "mor_router", "step_emb", "loop_norms", "yoco_conv", "yoco_ln")
+    )
+
+
 class Muon8BitOptimizer:
     """8-bit Muon (2D-Matrizen) + sqrt(v) 8-bit AdamW (1D/Embed) + Sparse Row-Adafactor (UltraMemV2)."""
 
@@ -128,6 +135,8 @@ class Muon8BitOptimizer:
         block_size: int = 256,
         use_compile: bool = True,
         mup_width_scale: float = 1.0,
+        backbone_lr_scale: float = 1.0,
+        adapter_lr_mult: float = 1.0,
     ):
         self.lr = lr
         self.muon_lr = muon_lr
@@ -137,6 +146,8 @@ class Muon8BitOptimizer:
         self.block_size = block_size
         self.use_compile = use_compile
         self.mup_width_scale = mup_width_scale
+        self.backbone_lr_scale = backbone_lr_scale
+        self.adapter_lr_mult = adapter_lr_mult
         self.named_params: list[tuple[str, nn.Parameter]] = [(n, p) for n, p in named_params if p.requires_grad]
         self.param_to_name: dict[int, str] = {id(p): n for n, p in self.named_params}
         self.state: dict[int, dict] = {}
@@ -300,15 +311,22 @@ class Muon8BitOptimizer:
 
     def step_single_param(self, p: nn.Parameter, grad: torch.Tensor, lr_scale: float = 1.0) -> None:
         name = self.param_to_name.get(id(p), "")
+        is_adapter = _is_loop_adapter(name)
+        group_mult = self.adapter_lr_mult if is_adapter else self.backbone_lr_scale
+
         if _is_ultramem_table(name, p) or (grad.is_sparse and name.endswith("values")):
-            self._step_adamw_8bit(p, grad, eff_lr=self.lr * lr_scale, row_factor=True)
+            self._step_adamw_8bit(p, grad, eff_lr=self.lr * self.backbone_lr_scale * lr_scale, row_factor=True)
             return
         if not _is_muon_candidate(name, p):
-            is_hidden_matrix = (p.ndim == 2) and not any(
-                k in name for k in ("tok_emb", "lm_head", "ln", "norm", "head_gate", "ultramem", "dw_conv")
-            )
-            mup_mult = self.mup_width_scale if is_hidden_matrix else 1.0
-            self._step_adamw_8bit(p, grad, eff_lr=self.lr * mup_mult * lr_scale, row_factor=False)
+            if is_adapter:
+                eff_lr = self.lr * self.adapter_lr_mult * lr_scale
+            else:
+                is_hidden_matrix = (p.ndim == 2) and not any(
+                    k in name for k in ("tok_emb", "lm_head", "ln", "norm", "head_gate", "ultramem", "dw_conv")
+                )
+                mup_mult = self.mup_width_scale if is_hidden_matrix else 1.0
+                eff_lr = self.lr * mup_mult * self.backbone_lr_scale * lr_scale
+            self._step_adamw_8bit(p, grad, eff_lr=eff_lr, row_factor=False)
             return
 
         pid = id(p)
@@ -326,7 +344,7 @@ class Muon8BitOptimizer:
         nesterov = g + self.momentum * buf
         ortho = newton_schulz_5(nesterov, steps=5, use_compile=self.use_compile).float()
         aspect = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
-        self._apply_update_to_param(p, ortho * aspect, eff_lr=self.muon_lr * lr_scale, wd=self.weight_decay)
+        self._apply_update_to_param(p, ortho * aspect, eff_lr=self.muon_lr * group_mult * lr_scale, wd=self.weight_decay)
 
     def step(self, lr_scale: float = 1.0) -> None:
         self.global_step += 1
@@ -658,6 +676,13 @@ def build_optimizer(model: nn.Module, cfg) -> tuple[object, LOMOFusedHookControl
         return StandardAdamWWrapper(named, lr=cfg.lr, weight_decay=cfg.weight_decay), None
 
     mup_scale = (float(cfg.mup_base_width) / float(cfg.d_model)) if getattr(cfg, "use_mup", False) else 1.0
+    is_run2 = getattr(cfg, "model_variant", "") == "run2"
+    backbone_lr_scale = (
+        float(getattr(cfg, "upcycle_backbone_lr_scale", 0.25))
+        if (is_run2 and getattr(cfg, "upcycle_from", None))
+        else 1.0
+    )
+    adapter_lr_mult = float(getattr(cfg, "loop_adapter_lr_mult", 5.0)) if is_run2 else 1.0
     opt = Muon8BitOptimizer(
         named,
         lr=cfg.lr,
@@ -666,6 +691,8 @@ def build_optimizer(model: nn.Module, cfg) -> tuple[object, LOMOFusedHookControl
         pure_bf16_sr=pure_sr,
         use_compile=cfg.hardware.use_compile,
         mup_width_scale=mup_scale,
+        backbone_lr_scale=backbone_lr_scale,
+        adapter_lr_mult=adapter_lr_mult,
     )
     lomo = (
         LOMOFusedHookController(opt, grad_accum_steps=cfg.grad_accum_steps, grad_clip=cfg.grad_clip)

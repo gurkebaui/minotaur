@@ -227,6 +227,8 @@ class Run2Config(BaseMinotaurConfig):
     max_loops: int = 4
     max_supported_loops: int = 8
     loop_warmup_frac: float = 0.25
+    upcycle_backbone_lr_scale: float = 0.25
+    loop_adapter_lr_mult: float = 5.0
     tbptt_k: int = 1  # Exp 5b: k=1 für +9.6% Speed bei minimalem BPB-Delta
     use_input_injection: bool = True
     use_true_zero_tanh_gate: bool = True  # Verbessert gegenüber sigmoid(0)=0.5 aus minotaur_exp

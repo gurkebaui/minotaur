@@ -102,6 +102,11 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     p.add_argument("--mor-capacity", type=float, default=0.35, help="Nur Run 2: MoR aktive Token-Quote ab Loop 2")
     p.add_argument("--no-mor", action="store_true", help="Nur Run 2: Mixture-of-Recursions deaktivieren")
     p.add_argument("--no-yoco-conv", action="store_true", help="Nur Run 2: Modul E4 YOCO-Conv deaktivieren")
+    p.add_argument("--upcycle-backbone-lr-scale", type=float, default=0.25, help="Nur Run 2: Backbone-LR-Faktor beim Upcycling")
+    p.add_argument("--loop-adapter-lr-mult", type=float, default=5.0, help="Nur Run 2: LR-Multiplikator für Loop-Adapter")
+    p.add_argument("--train-tokens", type=int, default=50_000_000, help="Ziel-Tokens für Trainings-Cache (z. B. 500000000)")
+    p.add_argument("--val-tokens", type=int, default=2_000_000, help="Ziel-Tokens für Val-Cache")
+    p.add_argument("--prepare-data-only", action="store_true", help="Nur Korpus-Cache laden/bauen und sauber beenden")
     p.add_argument("--resume", type=str, default=None, help="Pfad zu checkpoint_latest.pt zum Fortsetzen")
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--save-every", type=int, default=500)
@@ -142,6 +147,8 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         cfg.mor_capacity = max(0.05, min(1.0, float(args.mor_capacity)))
         cfg.use_mor = not args.no_mor
         cfg.use_yoco_conv_core = not args.no_yoco_conv
+        cfg.upcycle_backbone_lr_scale = max(0.01, float(args.upcycle_backbone_lr_scale))
+        cfg.loop_adapter_lr_mult = max(0.1, float(args.loop_adapter_lr_mult))
         if cfg.upcycle_from:
             up_meta = torch.load(cfg.upcycle_from, map_location="cpu", weights_only=False).get("config", {})
             for fld in (
@@ -183,6 +190,18 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     cfg.eval_every_steps = args.eval_every
     cfg.save_every_steps = args.save_every
 
+    if args.prepare_data_only:
+        tok_prep = HFTokenizerWrapper(cfg.tokenizer_name)
+        meta_prep = prepare_or_load_corpus(
+            args.dataset,
+            tok_prep,
+            Path(args.cache_dir),
+            train_tokens=args.train_tokens,
+            val_tokens=args.val_tokens,
+        )
+        print(f"[Data] Bereit: train={meta_prep['train_tokens']:,} Tokens, val={meta_prep['val_tokens']:,} Tokens", flush=True)
+        return 0
+
     run_dir = _make_run_dir(Path(args.runs_dir), f"model{args.model}", args.scale, args.tag)
     log_path = run_dir / "train.log"
 
@@ -206,7 +225,14 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         log(f"[Vocab] Großes Vokabular ({cfg.vocab_size}) -> CCE chunk_size={cfg.hardware.cce_chunk_size}")
     (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
 
-    meta = prepare_or_load_corpus(args.dataset, tok, Path(args.cache_dir), logger=log)
+    meta = prepare_or_load_corpus(
+        args.dataset,
+        tok,
+        Path(args.cache_dir),
+        train_tokens=args.train_tokens,
+        val_tokens=args.val_tokens,
+        logger=log,
+    )
     train_ds = PackedDataset(meta["train_bin"], cfg.seq_len, meta["eos_id"])
     val_ds = PackedDataset(meta["val_bin"], cfg.seq_len, meta["eos_id"])
 
@@ -282,6 +308,7 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     elapsed_offset = 0.0
     step = 0
     grew = resumed_grew
+    saved_pre_cooldown = False
     growth_step: int | None = resume_payload.get("growth_step") if resume_payload else None
 
     if resume_payload is not None:
@@ -333,6 +360,18 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
             cur_seq = min(active_cfg.seq_len, max(256, active_cfg.seq_len // 2))
 
         lr_scale = wsd.get_lr_scale_by_progress(progress)
+        if (
+            not saved_pre_cooldown
+            and not isinstance(raw_model, MinotaurRun2)
+            and cfg.use_wsd
+            and progress >= wsd.decay_start
+        ):
+            saved_pre_cooldown = True
+            torch.save(
+                {"config": active_cfg.to_dict(), "model_state": raw_model.state_dict(), "step": step},
+                run_dir / "checkpoint_pre_cooldown.pt",
+            )
+            log(f"[Save] Pre-Cooldown Checkpoint gespeichert bei step={step} (für optionales Run-2-Upcycling)")
         if growth_step is not None and (step - growth_step) < 200:
             lr_scale *= float(step - growth_step + 1) / 200.0
         if lomo is not None:
