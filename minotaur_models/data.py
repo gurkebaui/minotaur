@@ -38,26 +38,37 @@ class GPT2TokenizerWrapper(HFTokenizerWrapper):
         super().__init__("gpt2")
 
 
+_HF_STREAMING_PRESETS: dict[str, tuple[str, str, str, int, int]] = {
+    # preset: (hf_repo, hf_config, split, val_max_docs, train_skip_docs)
+    "fineweb_edu": ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", 20_000, 25_000),
+    "fineweb_de": ("HuggingFaceFW/fineweb-2", "deu_Latn", "train", 10_000, 15_000),
+    "wiki_de": ("wikimedia/wikipedia", "20231101.de", "train", 5_000, 8_000),
+    "finemath": ("HuggingFaceTB/finemath", "finemath-4plus", "train", 5_000, 8_000),
+    "cosmopedia_v2": ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", "train", 5_000, 8_000),
+}
+
+
 def _iter_texts(preset: str, split: str = "train", max_docs: int | None = None, logger=print) -> Iterator[str]:
-    if preset == "fineweb_edu":
+    if preset in _HF_STREAMING_PRESETS:
+        repo, cfg_name, hf_split, val_docs, train_skip = _HF_STREAMING_PRESETS[preset]
         try:
             from datasets import load_dataset
 
-            ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
-            # Val strikt am Anfang (0..20k), Train erst dahinter (>=25k) -> kein Train/Val Data Leakage
-            skipped = 0 if split == "val" else 25_000
-            doc_limit = (20_000 if max_docs is None else min(max_docs, 20_000)) if split == "val" else max_docs
+            ds = load_dataset(repo, name=cfg_name, split=hf_split, streaming=True)
+            # Val strikt am Anfang, Train erst nach train_skip -> kein Train/Val Data Leakage
+            skipped = 0 if split == "val" else train_skip
+            doc_limit = (val_docs if max_docs is None else min(max_docs, val_docs)) if split == "val" else max_docs
             for idx, row in enumerate(ds):
                 if idx < skipped:
                     continue
                 if doc_limit is not None and idx >= skipped + doc_limit:
                     break
-                txt = row.get("text", "")
+                txt = row.get("text") or row.get("content") or ""
                 if txt:
                     yield txt
             return
         except Exception as exc:
-            logger(f"[Data] fineweb_edu Fallback auf lokales tinystories ({exc})")
+            logger(f"[Data] {preset} Fallback auf lokales tinystories ({exc})")
             preset = "tinystories"
 
     if preset == "tinystories":
@@ -194,6 +205,69 @@ class PackedDataset:
                 indices,
             )
         return bx.to(device), by.to(device), bd.to(device), indices
+
+
+class WeightedPackedDataset:
+    """Gewichteter Multi-Source-Mixer über mehrere PackedDatasets (z. B. 85% EN + 15% DE)."""
+
+    def __init__(self, datasets: list[PackedDataset], weights: list[float], names: list[str]):
+        if not datasets or len(datasets) != len(weights):
+            raise ValueError("WeightedPackedDataset benötigt gleich viele Datasets und Gewichte.")
+        w_sum = sum(max(0.0, float(w)) for w in weights)
+        if w_sum <= 0.0:
+            raise ValueError("Summe der Dataset-Gewichte muss > 0 sein.")
+        self.datasets = datasets
+        self.weights = [max(0.0, float(w)) / w_sum for w in weights]
+        self.names = names
+
+    def __len__(self) -> int:
+        return sum(len(ds) for ds in self.datasets)
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        seq_len: int,
+        rng: random.Random,
+        device: torch.device,
+        max_chunk_idx: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        xs, ys, docs, idxs = [], [], [], []
+        cpu = torch.device("cpu")
+        for _ in range(batch_size):
+            ds = rng.choices(self.datasets, weights=self.weights, k=1)[0]
+            bx, by, bd, bi = ds.sample_batch(1, seq_len, rng, cpu, max_chunk_idx=max_chunk_idx)
+            xs.append(bx[0])
+            ys.append(by[0])
+            docs.append(bd[0])
+            idxs.append(bi[0])
+        bx, by, bd = torch.stack(xs), torch.stack(ys), torch.stack(docs)
+        if device.type == "cuda":
+            return (
+                bx.pin_memory().to(device, non_blocking=True),
+                by.pin_memory().to(device, non_blocking=True),
+                bd.pin_memory().to(device, non_blocking=True),
+                idxs,
+            )
+        return bx.to(device), by.to(device), bd.to(device), idxs
+
+
+def parse_dataset_mix(mix_str: str, default_train_tokens: int) -> list[tuple[str, float, int]]:
+    """Parst z. B. 'fineweb_edu:0.85:500000000,fineweb_de:0.15:100000000' -> [(name, weight, tokens)]."""
+    specs: list[tuple[str, float, int]] = []
+    for part in mix_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        fields = [f.strip() for f in part.split(":")]
+        if len(fields) == 2:
+            specs.append((fields[0], float(fields[1]), default_train_tokens))
+        elif len(fields) == 3:
+            specs.append((fields[0], float(fields[1]), int(fields[2])))
+        else:
+            raise ValueError(f"Ungültiges --dataset-mix Segment: {part!r} (erwartet 'name:weight[:tokens]')")
+    if not specs:
+        raise ValueError("--dataset-mix darf nicht leer sein.")
+    return specs
 
 
 class OfflineTopKDistillCache:

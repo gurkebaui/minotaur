@@ -58,3 +58,29 @@ Optional mit Warm-Start & Offline Top-16 Distillation:
 /home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/chat.py \
   --checkpoint minotaur_models/runs/<run_dir>/checkpoint_final.pt
 ```
+
+### EN+DE Pre-Training (`mid_500m`), Pause/Resume & Mid-Training Context Extension
+```bash
+# 1. Deutschen Anteil vorab laden (vorhandener 500M fineweb_edu Cache wird 1:1 wiederverwendet):
+/home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/train.py \
+  --model b --scale mid_500m --dataset fineweb_de --train-tokens 100000000 --prepare-data-only
+
+# 2. 1-2 Tage Pre-Training (85% EN + 15% DE, jeder Zeit per Ctrl+C sauber pausierbar):
+/home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/train.py \
+  --model b --scale mid_500m \
+  --dataset-mix fineweb_edu:0.85:500000000,fineweb_de:0.15:100000000 \
+  --max-minutes 2160 --save-every 500 --tag mid500_b_ende
+
+# 3. Nach Pause sauber fortsetzen (mit gleichem Gesamt-Budget --max-minutes):
+/home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/train.py \
+  --model b --scale mid_500m \
+  --dataset-mix fineweb_edu:0.85:500000000,fineweb_de:0.15:100000000 \
+  --max-minutes 2160 --resume minotaur_models/runs/<run_dir>/checkpoint_latest.pt
+
+# 4. Mid-Training (Context Extension 1k -> 8k + Math/DE + 0.3x LR):
+/home/henry/miniconda3/envs/minotaur/bin/python minotaur_models/train.py \
+  --model b --scale mid_500m --init-from minotaur_models/runs/<run_dir>/checkpoint_pre_cooldown.pt \
+  --seq-len 8192 --rope-base 500000 --batch-size 1 --grad-accum 4 --lr-mult 0.3 \
+  --dataset-mix fineweb_edu:0.40:500000000,finemath:0.35:100000000,cosmopedia_v2:0.15:100000000,fineweb_de:0.10:100000000 \
+  --max-minutes 480 --tag mid500_ctx8k
+```

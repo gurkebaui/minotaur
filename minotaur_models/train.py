@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+import signal
 import sys
 import time
 from datetime import datetime
@@ -26,6 +27,8 @@ from minotaur_models.data import (
     HFTokenizerWrapper,
     OfflineTopKDistillCache,
     PackedDataset,
+    WeightedPackedDataset,
+    parse_dataset_mix,
     prepare_or_load_corpus,
 )
 from minotaur_models.model_a import MinotaurModelA
@@ -45,6 +48,54 @@ def _make_run_dir(root: Path, model_tag: str, scale: str, user_tag: str) -> Path
     d = root / name
     d.mkdir(parents=True, exist_ok=False)
     return d
+
+
+def _save_checkpoint_atomic(payload: dict, dst_path: Path) -> None:
+    tmp = dst_path.with_suffix(".pt.tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, dst_path)
+
+
+def _build_datasets(
+    dataset: str,
+    dataset_mix: str | None,
+    tok: HFTokenizerWrapper,
+    cache_dir: Path,
+    seq_len: int,
+    train_tokens: int,
+    val_tokens: int,
+    logger=print,
+) -> tuple[object, PackedDataset, float]:
+    if not dataset_mix:
+        meta = prepare_or_load_corpus(
+            dataset, tok, cache_dir, train_tokens=train_tokens, val_tokens=val_tokens, logger=logger
+        )
+        return (
+            PackedDataset(meta["train_bin"], seq_len, meta["eos_id"]),
+            PackedDataset(meta["val_bin"], seq_len, meta["eos_id"]),
+            float(meta["bytes_per_token"]),
+        )
+
+    specs = parse_dataset_mix(dataset_mix, train_tokens)
+    train_parts, weights, names, bpts, val_metas = [], [], [], [], []
+    for ds_name, w, ds_toks in specs:
+        meta = prepare_or_load_corpus(
+            ds_name, tok, cache_dir, train_tokens=ds_toks, val_tokens=val_tokens, logger=logger
+        )
+        train_parts.append(PackedDataset(meta["train_bin"], seq_len, meta["eos_id"]))
+        weights.append(w)
+        names.append(ds_name)
+        bpts.append(float(meta["bytes_per_token"]))
+        val_metas.append((w, meta))
+    primary_meta = max(val_metas, key=lambda x: x[0])[1]
+    w_sum = sum(weights)
+    avg_bpt = sum(w * b for w, b in zip(weights, bpts)) / max(1e-6, w_sum)
+    logger(f"[DataMix] Aktiv: {[(n, round(w / w_sum, 3)) for n, w in zip(names, weights)]}")
+    return (
+        WeightedPackedDataset(train_parts, weights, names),
+        PackedDataset(primary_meta["val_bin"], seq_len, primary_meta["eos_id"]),
+        avg_bpt,
+    )
 
 
 @torch.no_grad()
@@ -77,13 +128,22 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     p.add_argument("--model", choices=["a", "b", "run2"], required=True, help="a = Modell A, b = Modell B (100%% From Scratch), run2 = Looped Reasoning")
     p.add_argument("--scale", choices=["test_small", "mid_500m", "target_3b"], default="test_small")
     p.add_argument("--hardware", choices=["rtx4060ti", "h100"], default="rtx4060ti")
-    p.add_argument("--dataset", choices=["fineweb_edu", "tinystories", "synthetic"], default="fineweb_edu")
+    p.add_argument(
+        "--dataset",
+        choices=["fineweb_edu", "fineweb_de", "wiki_de", "finemath", "cosmopedia_v2", "tinystories", "synthetic"],
+        default="fineweb_edu",
+    )
+    p.add_argument("--dataset-mix", type=str, default=None, help="Gewichteter Mix z. B. 'fineweb_edu:0.85:500000000,fineweb_de:0.15:100000000'")
     p.add_argument("--cache-dir", type=str, default="minotaur_exp/cache")
     p.add_argument("--runs-dir", type=str, default="minotaur_models/runs")
     p.add_argument("--max-minutes", type=float, default=60.0)
     p.add_argument("--max-steps", type=int, default=200_000)
     p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--grad-accum", type=int, default=None)
     p.add_argument("--seq-len", type=int, default=None)
+    p.add_argument("--rope-base", type=float, default=None, help="RoPE-Basis (z. B. 500000 für ABF Context-Extension)")
+    p.add_argument("--lr-mult", type=float, default=1.0, help="Skaliert lr und muon_lr (z. B. 0.3 für Mid-Training)")
+    p.add_argument("--init-from", type=str, default=None, help="Continual Pretraining / Mid-Training aus Checkpoint")
     p.add_argument("--warm-start", type=str, default=None, help="Nur Modell A: Pfad zu Minotaur-Checkpoint")
     p.add_argument("--warm-start-hf", type=str, default=None, help="Nur Modell A: HuggingFace Modellname")
     p.add_argument("--distill-teacher", type=str, default=None, help="Nur Modell A: Teacher-Modell für Offline Top-16 Distill")
@@ -182,9 +242,18 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
 
     if args.batch_size is not None:
         cfg.batch_size = args.batch_size
+    if args.grad_accum is not None:
+        cfg.grad_accum_steps = max(1, int(args.grad_accum))
     if args.seq_len is not None:
         cfg.seq_len = args.seq_len
         cfg.max_seq_len = max(cfg.max_seq_len, args.seq_len)
+    if args.rope_base is not None:
+        cfg.rope_base = float(args.rope_base)
+    if args.lr_mult != 1.0:
+        cfg.lr *= float(args.lr_mult)
+        cfg.muon_lr *= float(args.lr_mult)
+    if args.init_from and isinstance(cfg, ModelBConfig):
+        cfg.use_self_growth = False
     cfg.max_minutes = args.max_minutes
     cfg.max_steps = args.max_steps
     cfg.eval_every_steps = args.eval_every
@@ -192,14 +261,16 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
 
     if args.prepare_data_only:
         tok_prep = HFTokenizerWrapper(cfg.tokenizer_name)
-        meta_prep = prepare_or_load_corpus(
+        tr_ds, va_ds, bpt = _build_datasets(
             args.dataset,
+            args.dataset_mix,
             tok_prep,
             Path(args.cache_dir),
-            train_tokens=args.train_tokens,
-            val_tokens=args.val_tokens,
+            cfg.seq_len,
+            args.train_tokens,
+            args.val_tokens,
         )
-        print(f"[Data] Bereit: train={meta_prep['train_tokens']:,} Tokens, val={meta_prep['val_tokens']:,} Tokens", flush=True)
+        print(f"[Data] Bereit: train_chunks={len(tr_ds):,}, val_chunks={len(va_ds):,}, bpt={bpt:.3f}", flush=True)
         return 0
 
     run_dir = _make_run_dir(Path(args.runs_dir), f"model{args.model}", args.scale, args.tag)
@@ -225,16 +296,16 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
         log(f"[Vocab] Großes Vokabular ({cfg.vocab_size}) -> CCE chunk_size={cfg.hardware.cce_chunk_size}")
     (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
 
-    meta = prepare_or_load_corpus(
+    train_ds, val_ds, bytes_per_token = _build_datasets(
         args.dataset,
+        args.dataset_mix,
         tok,
         Path(args.cache_dir),
-        train_tokens=args.train_tokens,
-        val_tokens=args.val_tokens,
+        cfg.seq_len,
+        args.train_tokens,
+        args.val_tokens,
         logger=log,
     )
-    train_ds = PackedDataset(meta["train_bin"], cfg.seq_len, meta["eos_id"])
-    val_ds = PackedDataset(meta["val_bin"], cfg.seq_len, meta["eos_id"])
 
     distill_cache = None
     if isinstance(cfg, ModelAConfig) and cfg.use_offline_distill and cfg.teacher_model_name:
@@ -280,6 +351,10 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     if resume_payload is not None:
         raw_model.load_state_dict(resume_payload["model_state"])
         log(f"[Resume] Modell-Gewichte geladen aus '{args.resume}' (step={resume_payload.get('step', 0)}, grew={resumed_grew})")
+    elif args.init_from:
+        init_payload = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        raw_model.load_state_dict(init_payload["model_state"])
+        log(f"[InitFrom] Gewichte für Mid-Training geladen aus '{args.init_from}' (rope_base={cfg.rope_base}, seq_len={cfg.seq_len})")
     elif isinstance(cfg, Run2Config) and cfg.upcycle_from:
         up = raw_model.upcycle_from_run1(cfg.upcycle_from)
         log(f"[Run2] Verlustfreies Loop-Upcycling aus '{cfg.upcycle_from}': {up}")
@@ -311,16 +386,6 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
     saved_pre_cooldown = False
     growth_step: int | None = resume_payload.get("growth_step") if resume_payload else None
 
-    if resume_payload is not None:
-        if "optimizer_state" in resume_payload and hasattr(optimizer, "load_state_dict"):
-            optimizer.load_state_dict(resume_payload["optimizer_state"])
-        if ema is not None and resume_payload.get("ema_state") is not None:
-            ema.load_state_dict(resume_payload["ema_state"])
-        if "rng_state" in resume_payload:
-            rng.setstate(resume_payload["rng_state"])
-        step = int(resume_payload.get("step", 0))
-        elapsed_offset = float(resume_payload.get("train_elapsed", 0.0))
-
     def _compute_progress(cur_step: int, train_elapsed: float) -> float:
         if args.schedule_by == "steps":
             return cur_step / max(1, cfg.max_steps)
@@ -328,8 +393,72 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
             return train_elapsed / max(1e-3, budget_sec)
         return max(cur_step / max(1, cfg.max_steps), train_elapsed / max(1e-3, budget_sec))
 
+    if resume_payload is not None:
+        if "optimizer_state" in resume_payload and resume_payload["optimizer_state"] is not None and hasattr(optimizer, "load_state_dict"):
+            optimizer.load_state_dict(resume_payload["optimizer_state"])
+        if ema is not None and resume_payload.get("ema_state") is not None:
+            ema.load_state_dict(resume_payload["ema_state"])
+        if "rng_state" in resume_payload:
+            rng.setstate(resume_payload["rng_state"])
+        if "torch_rng_state" in resume_payload and resume_payload["torch_rng_state"] is not None:
+            try:
+                torch.set_rng_state(resume_payload["torch_rng_state"])
+            except Exception:
+                pass
+        if device.type == "cuda" and resume_payload.get("cuda_rng_state") is not None:
+            try:
+                torch.cuda.set_rng_state_all(resume_payload["cuda_rng_state"])
+            except Exception:
+                pass
+        step = int(resume_payload.get("step", 0))
+        elapsed_offset = float(resume_payload.get("train_elapsed", 0.0))
+        saved_pre_cooldown = bool(resume_payload.get("saved_pre_cooldown", False))
+        res_prog = _compute_progress(step, elapsed_offset)
+        res_lr_scale = wsd.get_lr_scale_by_progress(res_prog)
+        log(
+            f"[Resume] Fortsetzen ab step={step} | progress={100.0*res_prog:.2f}% | "
+            f"lr_scale={res_lr_scale:.4f} | opt_step={getattr(optimizer, 'global_step', '?')} | "
+            f"elapsed={elapsed_offset/60.0:.1f}/{cfg.max_minutes:.1f} min"
+        )
+        if elapsed_offset >= budget_sec:
+            log("[Resume-Warnung] elapsed >= max_minutes! Bitte --max-minutes auf das kumulierte Gesamtbudget setzen (z. B. 2880 für 48h).")
+
+    stop_requested = False
+
+    def _handle_stop_signal(signum, _frame):
+        nonlocal stop_requested
+        if not stop_requested:
+            stop_requested = True
+            print(f"\n[Pause] Signal {signum} empfangen — beende aktuellen Step und speichere Checkpoint sauber...", flush=True)
+
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+
+    def _build_ckpt_payload(next_step: int, lr_sc: float) -> dict:
+        cuda_rng = None
+        if device.type == "cuda":
+            try:
+                cuda_rng = torch.cuda.get_rng_state_all()
+            except Exception:
+                cuda_rng = None
+        return {
+            "config": active_cfg.to_dict(),
+            "model_state": raw_model.state_dict(),
+            "optimizer_state": optimizer.state_dict() if hasattr(optimizer, "state_dict") else None,
+            "ema_state": ema.state_dict() if ema is not None else None,
+            "step": next_step,
+            "grew": grew,
+            "growth_step": growth_step,
+            "saved_pre_cooldown": saved_pre_cooldown,
+            "train_elapsed": elapsed_offset + (time.perf_counter() - t_start) - paused_sec,
+            "last_lr_scale": lr_sc,
+            "rng_state": rng.getstate(),
+            "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": cuda_rng,
+        }
+
     exec_model.train()
-    while step < cfg.max_steps and (elapsed_offset + (time.perf_counter() - t_start) - paused_sec) < budget_sec:
+    while not stop_requested and step < cfg.max_steps and (elapsed_offset + (time.perf_counter() - t_start) - paused_sec) < budget_sec:
         train_elapsed = elapsed_offset + (time.perf_counter() - t_start) - paused_sec
         progress = _compute_progress(step, train_elapsed)
 
@@ -337,7 +466,7 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
             grew = True
             growth_step = step
             t_pause = time.perf_counter()
-            _, pre_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=8)
+            _, pre_bpb = _evaluate(raw_model, val_ds, bytes_per_token, active_cfg.seq_len, active_cfg.batch_size, device, max_batches=8)
             if lomo is not None:
                 lomo.remove()
             del optimizer, exec_model
@@ -350,7 +479,7 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
             optimizer, lomo = build_optimizer(raw_model, cfg)
             ema = ModelEMA(raw_model, decay=cfg.ema_decay, update_every=cfg.ema_update_every) if cfg.use_ema else None
             active_cfg = cfg
-            _, post_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=8)
+            _, post_bpb = _evaluate(raw_model, val_ds, bytes_per_token, active_cfg.seq_len, active_cfg.batch_size, device, max_batches=8)
             paused_sec += time.perf_counter() - t_pause
             p_sum2 = raw_model.parameter_summary()
             log(f"[ModelB] Self-Growth ausgeführt -> {p_sum2['total']/1e6:.2f}M Params | BPB: {pre_bpb:.4f} -> {post_bpb:.4f}")
@@ -367,7 +496,7 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
             and progress >= wsd.decay_start
         ):
             saved_pre_cooldown = True
-            torch.save(
+            _save_checkpoint_atomic(
                 {"config": active_cfg.to_dict(), "model_state": raw_model.state_dict(), "step": step},
                 run_dir / "checkpoint_pre_cooldown.pt",
             )
@@ -431,38 +560,33 @@ def main() -> int: # holy flagging, why do ai models love this so much? i like m
 
         if step > 0 and step % active_cfg.eval_every_steps == 0:
             t_pause = time.perf_counter()
-            vl, vb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=16)
+            vl, vb = _evaluate(raw_model, val_ds, bytes_per_token, active_cfg.seq_len, active_cfg.batch_size, device, max_batches=16)
             paused_sec += time.perf_counter() - t_pause
             log(f"[Eval] step={step} val_loss={vl:.4f} val_bpb={vb:.4f}")
 
-        if step > 0 and step % active_cfg.save_every_steps == 0:
-            torch.save(
-                {
-                    "config": active_cfg.to_dict(),
-                    "model_state": raw_model.state_dict(),
-                    "optimizer_state": optimizer.state_dict() if hasattr(optimizer, "state_dict") else None,
-                    "ema_state": ema.state_dict() if ema is not None else None,
-                    "step": step + 1,
-                    "grew": grew,
-                    "growth_step": growth_step,
-                    "train_elapsed": elapsed_offset + (time.perf_counter() - t_start) - paused_sec,
-                    "rng_state": rng.getstate(),
-                },
-                run_dir / "checkpoint_latest.pt",
-            )
+        if (step > 0 and step % active_cfg.save_every_steps == 0) or stop_requested:
+            _save_checkpoint_atomic(_build_ckpt_payload(step + 1, lr_scale), run_dir / "checkpoint_latest.pt")
+            if stop_requested:
+                log(f"[Pause] Sauber gespeichert bei step={step + 1} -> Fortsetzen mit: --resume {run_dir / 'checkpoint_latest.pt'}")
+                step += 1
+                break
 
         step += 1
 
+    if stop_requested:
+        gc.collect()
+        return 0
+
     # Finale Validation (Raw + EMA getrennt geloggt) & Checkpoint
-    val_loss_raw, val_bpb_raw = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=32)
+    val_loss_raw, val_bpb_raw = _evaluate(raw_model, val_ds, bytes_per_token, active_cfg.seq_len, active_cfg.batch_size, device, max_batches=32)
     val_loss, val_bpb = val_loss_raw, val_bpb_raw
     if ema is not None:
         ema.apply_to(raw_model)
-        val_loss, val_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=32)
+        val_loss, val_bpb = _evaluate(raw_model, val_ds, bytes_per_token, active_cfg.seq_len, active_cfg.batch_size, device, max_batches=32)
     if isinstance(raw_model, MinotaurRun2):
         tts = {}
         for r_eval in (1, 2, 4):
-            _, r_bpb = _evaluate(raw_model, val_ds, meta["bytes_per_token"], active_cfg.seq_len, active_cfg.batch_size, device, max_batches=16, num_loops=r_eval)
+            _, r_bpb = _evaluate(raw_model, val_ds, bytes_per_token, active_cfg.seq_len, active_cfg.batch_size, device, max_batches=16, num_loops=r_eval)
             tts[f"R={r_eval}"] = round(r_bpb, 4)
         log(f"[Run2 TTS] {tts}")
     peak_mb = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0) if device.type == "cuda" else 0.0
