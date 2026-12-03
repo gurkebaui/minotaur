@@ -28,7 +28,7 @@ class HardwareProfile:
                 name="rtx4060ti",
                 use_selective_ckpt=True,
                 precision_mode="pure_bf16_sr",
-                use_lomo_hook=True,
+                use_lomo_hook=False,
                 cce_chunk_size=1024,
             )
         if target == "h100":
@@ -61,13 +61,15 @@ class BaseMinotaurConfig:
     mup_base_width: int = 256
     mup_base_head_dim: int = 64
 
-    # Validierte Backbone-Features (Exp 0b + 2a)
+    # Validierte Backbone-Features
     use_qk_norm: bool = True
-    activation: str = "relu2"
+    activation: str = "swiglu"
     use_doc_masking: bool = True
-    use_cola: bool = True
-    cola_rank_ratio: float = 0.25
+    use_cola: bool = False
+    cola_rank_ratio: float = 0.35
     cola_rank_override: int | None = None
+    cola_use_silu: bool = False
+    cola_in_conv: bool = False
     use_lfm3_hybrid: bool = True
     conv_kernel_size: int = 7
     swa_window: int = 256
@@ -75,19 +77,27 @@ class BaseMinotaurConfig:
     use_mla: bool = True
     mla_kv_lora_rank: int = 192
 
-    # UltraMemV2 (1:4 Verhältnis zum CoLA-Backbone, nach Global-Attention in mittleren Layern)
+    # UltraMemV2 (L2-Keys + 1 vektorisierter Gather)
     use_ultramem: bool = True
-    ultramem_keys_sqrt: int = 512
-    ultramem_num_tables: int = 1
+    ultramem_keys_sqrt: int = 256
+    ultramem_num_tables: int = 2
     ultramem_top_k: int = 16
     ultramem_val_dim: int = 512
     ultramem_layers: list[int] = field(default_factory=lambda: [5, 11])
+    ultramem_l2_keys: bool = True
+    ultramem_value_lr_mult: float = 8.0
+    ultramem_key_dropout: float = 0.05
+    ultramem_key_dropout_frac: float = 0.05
 
-    # Optimizer & Schedule (Exp 1a-Fix: 8-bit Muon + sqrt(v) AdamW + FP32-CPU-EMA)
+    # Optimizer & Schedule (Spektrales muP-Muon + Polar Express + CWD=0.1 + FP32-CPU-EMA)
     optimizer_type: str = "muon_8bit"  # "muon_8bit" | "adamw"
     lr: float = 3e-4
     muon_lr: float = 0.01
-    weight_decay: float = 0.01
+    weight_decay: float = 0.1
+    muon_weight_decay: float = 0.1
+    muon_use_polar_express: bool = True
+    muon_cautious_wd: bool = True
+    muon_fp32_momentum: bool = True
     grad_clip: float = 1.0
     use_wsd: bool = True
     wsd_warmup_frac: float = 0.05
@@ -118,6 +128,26 @@ class BaseMinotaurConfig:
 
     def apply_scale(self, scale: str) -> None:
         self.scale = scale
+        if scale == "proxy_150m":
+            self.vocab_size = 32768
+            self.d_model = 768
+            self.n_layers = 16
+            self.n_heads = 12
+            self.n_kv_heads = 4
+            self.mlp_dim = 2048
+            self.cola_rank_ratio = 0.35
+            self.mla_kv_lora_rank = 192
+            self.swa_window = 256
+            self.max_seq_len = 1024
+            self.seq_len = 1024
+            self.batch_size = 8
+            self.grad_accum_steps = 4
+            self.ultramem_keys_sqrt = 256
+            self.ultramem_num_tables = 2
+            self.ultramem_top_k = 16
+            self.ultramem_val_dim = 512
+            self.ultramem_layers = [5, 11]
+            return
         if scale == "test_small":
             self.d_model = 768
             self.n_layers = 16
@@ -169,6 +199,7 @@ class BaseMinotaurConfig:
             self.seq_len = 2048
             self.batch_size = 2
             self.grad_accum_steps = 2
+            self.muon_fp32_momentum = False
             self.ultramem_keys_sqrt = 1024
             self.ultramem_num_tables = 1
             self.ultramem_top_k = 16
@@ -204,14 +235,14 @@ class ModelAConfig(BaseMinotaurConfig):
 
 @dataclass
 class ModelBConfig(BaseMinotaurConfig):
-    """Modell B: Strikt 100% From Scratch (Self-Growth via HyperCloning + GStack + Zero-Init UltraMemV2)."""
+    """Modell B: Strikt 100% From Scratch (optional Self-Growth via HyperCloning + GStack)."""
 
     model_variant: str = "model_b"
-    use_self_growth: bool = True
+    use_self_growth: bool = False
     growth_stage1_width_div: int = 2
     growth_stage1_depth_div: int = 2
     growth_split_frac: float = 0.40
-    seq_len_warmup: bool = True
+    seq_len_warmup: bool = False
 
 
 @dataclass

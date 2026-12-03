@@ -38,8 +38,12 @@ class GPT2TokenizerWrapper(HFTokenizerWrapper):
         super().__init__("gpt2")
 
 
-_HF_STREAMING_PRESETS: dict[str, tuple[str, str, str, int, int]] = {
+_HF_STREAMING_PRESETS: dict[str, tuple[str, str | None, str, int, int]] = {
     # preset: (hf_repo, hf_config, split, val_max_docs, train_skip_docs)
+    "climbmix": ("karpathy/climbmix-400b-shuffle", None, "train", 15_000, 20_000),
+    "finepdfs_edu": ("HuggingFaceFW/finepdfs-edu", "eng_Latn", "train", 5_000, 10_000),
+    "fineweb2_hq_de": ("epfml/FineWeb2-HQ", "deu_Latn", "train", 15_000, 20_000),
+    "opc_code": ("OpenCoder-LLM/opc-fineweb-code-corpus", None, "train", 10_000, 15_000),
     "fineweb_edu": ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", 20_000, 25_000),
     "fineweb_de": ("HuggingFaceFW/fineweb-2", "deu_Latn", "train", 10_000, 15_000),
     "wiki_de": ("wikimedia/wikipedia", "20231101.de", "train", 5_000, 8_000),
@@ -112,11 +116,13 @@ def prepare_or_load_corpus(
         return {"train_bin": train_bin, "val_bin": val_bin, **meta}
 
     logger(f"[Data] Baue Korpus-Cache '{tag}' (train={train_tokens/1e6:.1f}M, val={val_tokens/1e6:.1f}M Tokens)...")
+    bin_dtype = np.uint16 if tokenizer.vocab_size <= 65535 else np.uint32
+    dtype_name = "uint16" if bin_dtype is np.uint16 else "uint32"
 
     def _fill(split: str, target_toks: int, dst_path: Path) -> tuple[int, int]:
         import time
 
-        mm = np.memmap(dst_path, dtype=np.uint32, mode="w+", shape=(target_toks,))
+        mm = np.memmap(dst_path, dtype=bin_dtype, mode="w+", shape=(target_toks,))
         idx, total_bytes = 0, 0
         next_log = max(1, min(target_toks // 10, 25_000_000))
         t0 = time.perf_counter()
@@ -131,7 +137,7 @@ def prepare_or_load_corpus(
                 ids = t_ids + [tokenizer.eos_token_id]
                 n = min(len(ids), target_toks - idx)
                 if n > 0:
-                    mm[idx : idx + n] = np.asarray(ids[:n], dtype=np.uint32)
+                    mm[idx : idx + n] = np.asarray(ids[:n], dtype=bin_dtype)
                     idx += n
                     total_bytes += len(t_str.encode("utf-8"))
                 if idx >= next_log and idx < target_toks:
@@ -151,40 +157,51 @@ def prepare_or_load_corpus(
     n_tr, b_tr = _fill("train", train_tokens, train_bin)
     n_va, _ = _fill("val", val_tokens, val_bin)
     bpt = float(b_tr) / float(max(1, n_tr))
-    meta = {"train_tokens": n_tr, "val_tokens": n_va, "bytes_per_token": bpt, "eos_id": tokenizer.eos_token_id}
+    meta = {
+        "train_tokens": n_tr,
+        "val_tokens": n_va,
+        "bytes_per_token": bpt,
+        "eos_id": tokenizer.eos_token_id,
+        "dtype": dtype_name,
+    }
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return {"train_bin": train_bin, "val_bin": val_bin, **meta}
 
 
 class PackedDataset:
-    """Zero-Padding Sequence Packing mit EoS-basierten Document-IDs."""
+    """Zero-Padding Sequence Packing mit EoS-basierten Document-IDs & Epochen-Permutation."""
 
-    def __init__(self, bin_path: Path, seq_len: int, eos_id: int):
-        self.data = np.memmap(bin_path, dtype=np.uint32, mode="r")
+    def __init__(self, bin_path: Path, seq_len: int, eos_id: int, dtype_name: str = "uint32"):
+        np_dtype = np.uint16 if dtype_name == "uint16" else np.uint32
+        self.data = np.memmap(bin_path, dtype=np_dtype, mode="r")
         self.seq_len = seq_len
         self.eos_id = eos_id
         self.n_chunks = max(1, (len(self.data) - 1) // seq_len)
+        self._perm: list[int] | None = None
+        self._perm_limit: int = -1
+        self._perm_pos: int = 0
 
     def __len__(self) -> int:
         return self.n_chunks
 
-    def sample_batch(
-        self,
-        batch_size: int,
-        seq_len: int,
-        rng: random.Random,
-        device: torch.device,
-        max_chunk_idx: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
-        max_start = max(1, len(self.data) - seq_len - 1)
-        if max_chunk_idx is not None:
-            limit = max(1, min(self.n_chunks, int(max_chunk_idx)))
-            stride = self.seq_len
-        else:
-            limit = max(1, (len(self.data) - 1) // seq_len)
-            stride = seq_len
+    def _next_indices(self, batch_size: int, limit: int, rng: random.Random) -> list[int]:
+        if self._perm is None or self._perm_limit != limit:
+            self._perm = list(range(limit))
+            rng.shuffle(self._perm)
+            self._perm_limit = limit
+            self._perm_pos = 0
+        out: list[int] = []
+        for _ in range(batch_size):
+            if self._perm_pos >= limit:
+                rng.shuffle(self._perm)
+                self._perm_pos = 0
+            out.append(self._perm[self._perm_pos])
+            self._perm_pos += 1
+        return out
 
-        indices = [rng.randrange(limit) for _ in range(batch_size)]
+    def get_chunks(self, indices: list[int], seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        max_start = max(1, len(self.data) - seq_len - 1)
+        stride = seq_len
         xs, ys, docs = [], [], []
         for idx in indices:
             start = min(idx * stride, max_start)
@@ -205,6 +222,21 @@ class PackedDataset:
                 indices,
             )
         return bx.to(device), by.to(device), bd.to(device), indices
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        seq_len: int,
+        rng: random.Random,
+        device: torch.device,
+        max_chunk_idx: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        if max_chunk_idx is not None:
+            limit = max(1, min(self.n_chunks, int(max_chunk_idx)))
+        else:
+            limit = max(1, (len(self.data) - 1) // seq_len)
+        indices = self._next_indices(batch_size, limit, rng)
+        return self.get_chunks(indices, seq_len, device)
 
 
 class WeightedPackedDataset:

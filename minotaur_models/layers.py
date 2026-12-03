@@ -129,7 +129,7 @@ class RMSNorm(nn.Module): # it is rms norm, what else to say (but it is fast cau
         if self._liger is not None and x.is_cuda:
             return self._liger(x)
         if self.use_fused and hasattr(F, "rms_norm"):
-            return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
+            return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps).to(x.dtype)
         x_f = x.float()
         normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (normed * self.weight.float()).to(x.dtype)
@@ -183,68 +183,86 @@ class RotaryEmbedding(nn.Module): # advanced RoPE cause lfm showed how to do it 
         return out_rot if x_pass.shape[-1] == 0 else torch.cat((out_rot, x_pass), dim=-1)
 
 
-class CoLALinear(nn.Module): # now this is cool, we basically using LoRA but cause i am cheap, i am not fine tuning i am pre training using LoRA (kinda)
+class CoLALinear(nn.Module):  # Linear Low-Rank Faktorisierung (optional mit SiLU)
 
-    def __init__(self, in_features: int, out_features: int, rank: int, round_rank: bool = True):
+    def __init__(self, in_features: int, out_features: int, rank: int, round_rank: bool = True, use_silu: bool = False):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
+        self.use_silu = use_silu
         self.rank = _round_up_16(rank) if round_rank else max(8, int(rank))
         self.down = nn.Linear(in_features, self.rank, bias=False)
         self.up = nn.Linear(self.rank, out_features, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.up(F.silu(self.down(x)))
+        h = self.down(x)
+        return self.up(F.silu(h) if self.use_silu else h)
 
 
-class ReLU2MLP(nn.Module):  # relu^2 is cool (i think)
+class ReLU2MLP(nn.Module):  # Sauberes SwiGLU (Dense oder Linear-CoLA) + optionales ReLU²
 
     def __init__(
         self,
         d_model: int,
         mlp_dim: int,
-        activation: str = "relu2",
-        use_cola: bool = True,
-        cola_rank_ratio: float = 0.25,
+        activation: str = "swiglu",
+        use_cola: bool = False,
+        cola_rank_ratio: float = 0.35,
         cola_rank_override: int | None = None,
+        cola_use_silu: bool = False,
     ):
         super().__init__()
         self.activation = activation
         self.use_cola = use_cola
-        if use_cola: # only if we cola
+        if use_cola:
             rank = cola_rank_override if cola_rank_override is not None else _round_up_16(int(d_model * cola_rank_ratio))
             rr = cola_rank_override is None
-            self.w_in = CoLALinear(d_model, mlp_dim // 2, rank=rank, round_rank=rr)
-            self.w_out = CoLALinear(mlp_dim // 2, d_model, rank=rank, round_rank=rr)
+            if activation == "swiglu":
+                self.w_gate_in = CoLALinear(d_model, 2 * mlp_dim, rank=rank, round_rank=rr, use_silu=cola_use_silu)
+                self.w_in = None
+                self.w_gate = None
+                self.w_out = CoLALinear(mlp_dim, d_model, rank=rank, round_rank=rr, use_silu=cola_use_silu)
+            else:
+                self.w_gate_in = None
+                self.w_in = CoLALinear(d_model, mlp_dim // 2, rank=rank, round_rank=rr, use_silu=cola_use_silu)
+                self.w_out = CoLALinear(mlp_dim // 2, d_model, rank=rank, round_rank=rr, use_silu=cola_use_silu)
+                self.w_gate = None
+        elif activation == "swiglu":
+            self.w_gate_in = nn.Linear(d_model, 2 * mlp_dim, bias=False)
+            self.w_in = None
             self.w_gate = None
-        elif activation == "swiglu": # swiglu
-            self.w_in = nn.Linear(d_model, mlp_dim, bias=False)
-            self.w_gate = nn.Linear(d_model, mlp_dim, bias=False)
             self.w_out = nn.Linear(mlp_dim, d_model, bias=False)
-        else: # not swiglu and not relu^2
+        else:
+            self.w_gate_in = None
             self.w_in = nn.Linear(d_model, mlp_dim, bias=False)
             self.w_gate = None
             self.w_out = nn.Linear(mlp_dim, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.use_cola:
-            h = self.w_in(x)
-            h = F.relu(h).pow(2) if self.activation == "relu2" else F.silu(h)
-            return self.w_out(h)
         if self.activation == "swiglu":
-            return self.w_out(F.silu(self.w_gate(x)) * self.w_in(x))
-        return self.w_out(F.relu(self.w_in(x)).pow(2))
+            g, v = self.w_gate_in(x).chunk(2, dim=-1)
+            return self.w_out(F.silu(g) * v)
+        h = self.w_in(x)
+        h = F.relu(h).pow(2) if self.activation == "relu2" else F.silu(h)
+        return self.w_out(h)
 
 
 class DoubleGatedShortConv(nn.Module):  # straight from lfm, great and i like it :)
-    def __init__(self, d_model: int, kernel_size: int = 7, linear_factory: Callable[[int, int], nn.Module] | None = None):
+    def __init__(
+        self,
+        d_model: int,
+        kernel_size: int = 7,
+        linear_factory: Callable[[int, int], nn.Module] | None = None,
+        in_linear_factory: Callable[[int, int], nn.Module] | None = None,
+    ):
         super().__init__()
         self.d_model = d_model
         self.kernel_size = kernel_size
-        mk_lin = linear_factory or (lambda i, o: nn.Linear(i, o, bias=False))
-        self.in_proj = mk_lin(d_model, 3 * d_model)
+        mk_in = in_linear_factory or (lambda i, o: nn.Linear(i, o, bias=False))
+        mk_out = linear_factory or (lambda i, o: nn.Linear(i, o, bias=False))
+        self.in_proj = mk_in(d_model, 3 * d_model)
         self.dw_conv = nn.Conv1d(d_model, d_model, kernel_size=kernel_size, groups=d_model, bias=True)
-        self.out_proj = mk_lin(d_model, d_model)
+        self.out_proj = mk_out(d_model, d_model)
 
     def forward(self, x: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
         b_gate, c_gate, x_v = self.in_proj(x).chunk(3, dim=-1)
@@ -310,6 +328,7 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
             nn.init.constant_(self.head_gate.bias, 2.0)
 
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len, base=rope_base, partial_frac=partial_rope_frac)
+        self.last_attn_backend: str | None = None
 
     def forward(
         self,
@@ -342,6 +361,7 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
         win = (self.window_size - 1, 0) if self.window_size is not None else (-1, -1)
 
         if use_fa and doc_ids is not None and _flash_attn_varlen_func is not None:
+            self.last_attn_backend = "flash_attn_varlen"
             if cu_seqlens is None or max_seqlen is None:
                 cu_seqlens, max_seqlen = _build_cu_seqlens(doc_ids)
             q_fa = q.transpose(1, 2).reshape(B * T, self.n_heads, self.head_dim)
@@ -360,6 +380,7 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
                 window_size=win,
             ).view(B, T, self.n_heads, self.head_dim)
         elif use_fa and doc_ids is None and _flash_attn_func is not None:
+            self.last_attn_backend = "flash_attn"
             attn_out = _flash_attn_func(
                 q.transpose(1, 2),
                 k.transpose(1, 2),
@@ -369,6 +390,7 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
                 window_size=win,
             )
         elif flex_block_mask is not None and _flex_attention is not None and x.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+            self.last_attn_backend = "flex_attention"
             fa_fn = _get_flex_attention()
             attn_out = fa_fn(
                 q,
@@ -379,6 +401,7 @@ class HybridAttention(nn.Module): # what it says, hybrid, i use 50% lfm, 25% swa
                 enable_gqa=(self.n_kv_heads != self.n_heads),
             ).transpose(1, 2)
         else:
+            self.last_attn_backend = "sdpa"
             if self.n_kv_heads != self.n_heads:
                 rep = self.n_heads // self.n_kv_heads
                 k = k.repeat_interleave(rep, dim=1)
@@ -403,16 +426,19 @@ def _sparse_embedding(indices: torch.Tensor, weight: torch.Tensor) -> torch.Tens
     return F.embedding(indices, weight, sparse=True)
 
 
-class UltraMemV2Layer(nn.Module): #this is gemini implimentign MoME, i got no clue how it exactly works but gemini does so it is fine
+class UltraMemV2Layer(nn.Module):
+    """Vektorisiertes L2-UltraMemV2 (1 Gather für alle Tables, kein Graph-Break-Loop, optional SMFT-Maske)."""
 
     def __init__(
         self,
         d_model: int,
-        keys_sqrt: int = 512,
+        keys_sqrt: int = 256,
         num_tables: int = 2,
         top_k: int = 16,
         val_dim: int = 512,
         zero_init_out: bool = False,
+        l2_keys: bool = True,
+        key_dropout_p: float = 0.0,
     ):
         super().__init__()
         self.d_model = d_model
@@ -422,10 +448,19 @@ class UltraMemV2Layer(nn.Module): #this is gemini implimentign MoME, i got no cl
         self.val_dim = val_dim
         self.total_slots = num_tables * keys_sqrt * keys_sqrt
         self.key_dim = max(32, min(128, d_model // 4))
+        self.l2_keys = l2_keys
+        self.key_dropout_p = float(key_dropout_p)
+        self.smft_trainable_mask: torch.Tensor | None = None
+        self._capture_indices: bool = False
+        self._last_indices: torch.Tensor | None = None
+        self._last_weights: torch.Tensor | None = None
 
         self.q_proj = nn.Linear(d_model, num_tables * 2 * self.key_dim, bias=False)
-        self.keys1 = nn.Parameter(torch.empty(num_tables, keys_sqrt, self.key_dim).normal_(0.0, 0.02))
-        self.keys2 = nn.Parameter(torch.empty(num_tables, keys_sqrt, self.key_dim).normal_(0.0, 0.02))
+        k1 = F.normalize(torch.randn(num_tables, keys_sqrt, self.key_dim), dim=-1)
+        k2 = F.normalize(torch.randn(num_tables, keys_sqrt, self.key_dim), dim=-1)
+        self.keys1 = nn.Parameter(k1 if l2_keys else k1 * (1.0 / math.sqrt(self.key_dim)))
+        self.keys2 = nn.Parameter(k2 if l2_keys else k2 * (1.0 / math.sqrt(self.key_dim)))
+        self.log_temp = nn.Parameter(torch.full((num_tables,), math.log(10.0)))
         self.values = nn.Parameter(torch.empty(self.total_slots, val_dim).normal_(0.0, 0.02))
         self.out_proj = nn.Linear(val_dim, d_model, bias=False)
         if zero_init_out:
@@ -434,28 +469,54 @@ class UltraMemV2Layer(nn.Module): #this is gemini implimentign MoME, i got no cl
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, _ = x.shape
         N = B * T
+        H = self.num_tables
         x_flat = x.reshape(N, self.d_model)
-        q = self.q_proj(x_flat).view(N, self.num_tables, 2, self.key_dim)
+        q = self.q_proj(x_flat).view(N, H, 2, self.key_dim)
+        if self.training and self.key_dropout_p > 0.0:
+            q = F.dropout(q, p=self.key_dropout_p, training=True)
 
-        k_cand = max(4, min(self.keys_sqrt, int(math.ceil(math.sqrt(self.top_k)) * 2)))
+        q1, q2 = q[:, :, 0, :], q[:, :, 1, :]
+        k1, k2 = self.keys1, self.keys2
+        if self.l2_keys:
+            q1 = F.normalize(q1.float(), dim=-1, eps=1e-6).to(x.dtype)
+            q2 = F.normalize(q2.float(), dim=-1, eps=1e-6).to(x.dtype)
+            k1 = F.normalize(k1.float(), dim=-1, eps=1e-6).to(x.dtype)
+            k2 = F.normalize(k2.float(), dim=-1, eps=1e-6).to(x.dtype)
+            temp = self.log_temp.clamp(math.log(1.0), math.log(50.0)).exp().to(x.dtype).view(1, H, 1)
+        else:
+            temp = None
+
+        s1 = torch.einsum("nhd,hkd->nhk", q1, k1)
+        s2 = torch.einsum("nhd,hkd->nhk", q2, k2)
+        if temp is not None:
+            s1 = s1 * temp
+            s2 = s2 * temp
+
+        k_cand = max(16, min(self.keys_sqrt, int(math.ceil(math.sqrt(self.top_k)) * 4)))
         k_final = min(self.top_k, k_cand * k_cand)
 
-        out_acc = torch.zeros(N, self.val_dim, device=x.device, dtype=x.dtype)
-        for t_idx in range(self.num_tables):
-            q1, q2 = q[:, t_idx, 0, :], q[:, t_idx, 1, :]
-            s1, idx1 = torch.topk(q1 @ self.keys1[t_idx].t(), k=k_cand, dim=-1)
-            s2, idx2 = torch.topk(q2 @ self.keys2[t_idx].t(), k=k_cand, dim=-1)
+        v1, i1 = torch.topk(s1, k=k_cand, dim=-1)
+        v2, i2 = torch.topk(s2, k=k_cand, dim=-1)
 
-            grid_s = (s1.unsqueeze(-1) + s2.unsqueeze(-2)).reshape(N, k_cand * k_cand)
-            grid_i = (idx1.unsqueeze(-1) * self.keys_sqrt + idx2.unsqueeze(-2)).reshape(N, k_cand * k_cand)
+        grid_s = (v1.unsqueeze(-1) + v2.unsqueeze(-2)).reshape(N, H, k_cand * k_cand)
+        grid_i = (i1.unsqueeze(-1) * self.keys_sqrt + i2.unsqueeze(-2)).reshape(N, H, k_cand * k_cand)
 
-            top_s, top_pos = torch.topk(grid_s, k=k_final, dim=-1)
-            top_i = torch.gather(grid_i, 1, top_pos) + (t_idx * self.keys_sqrt * self.keys_sqrt)
-            weights = F.softmax(top_s.float(), dim=-1).to(x.dtype)
-            vals = _sparse_embedding(top_i, self.values)
-            out_acc = out_acc + (weights.unsqueeze(-1) * vals).sum(dim=1)
+        top_s, top_pos = torch.topk(grid_s, k=k_final, dim=-1)
+        table_offsets = (torch.arange(H, device=x.device) * (self.keys_sqrt * self.keys_sqrt)).view(1, H, 1)
+        top_i = torch.gather(grid_i, -1, top_pos) + table_offsets  # (N, H, k_final)
 
-        out_acc = out_acc / float(self.num_tables)
+        weights = F.softmax(top_s.float(), dim=-1).to(x.dtype)
+        vals = _sparse_embedding(top_i.reshape(N, H * k_final), self.values).view(N, H, k_final, self.val_dim)
+
+        if self.smft_trainable_mask is not None:
+            m = self.smft_trainable_mask[top_i].unsqueeze(-1).to(vals.dtype)
+            vals = vals * m + vals.detach() - (vals * m).detach()
+
+        if self._capture_indices:
+            self._last_indices = top_i.detach()
+            self._last_weights = weights.detach()
+
+        out_acc = (weights.unsqueeze(-1) * vals).sum(dim=2).mean(dim=1)
         return self.out_proj(out_acc).view(B, T, self.d_model)
 
 
@@ -473,10 +534,12 @@ class MinotaurBlock(nn.Module):
         if cfg.use_cola:
             rank = cfg.cola_rank_override if cfg.cola_rank_override is not None else _round_up_16(int(cfg.d_model * cfg.cola_rank_ratio))
             rr = cfg.cola_rank_override is None
-            lin_factory = lambda i, o, r=rank, rnd=rr: CoLALinear(i, o, rank=r, round_rank=rnd)
+            use_silu = bool(getattr(cfg, "cola_use_silu", False))
+            lin_factory = lambda i, o, r=rank, rnd=rr, us=use_silu: CoLALinear(i, o, rank=r, round_rank=rnd, use_silu=us)
 
         if mixer_type == "conv":
-            self.mixer = DoubleGatedShortConv(cfg.d_model, cfg.conv_kernel_size, linear_factory=lin_factory)
+            in_lf = lin_factory if (cfg.use_cola and getattr(cfg, "cola_in_conv", False)) else None
+            self.mixer = DoubleGatedShortConv(cfg.d_model, cfg.conv_kernel_size, linear_factory=lin_factory, in_linear_factory=in_lf)
         else:
             win = cfg.swa_window if mixer_type == "swa" else None
             self.mixer = HybridAttention(
@@ -504,6 +567,7 @@ class MinotaurBlock(nn.Module):
             cfg.use_cola,
             cfg.cola_rank_ratio,
             cola_rank_override=cfg.cola_rank_override,
+            cola_use_silu=bool(getattr(cfg, "cola_use_silu", False)),
         )
         self.ultramem = (
             UltraMemV2Layer(
@@ -513,6 +577,8 @@ class MinotaurBlock(nn.Module):
                 top_k=cfg.ultramem_top_k,
                 val_dim=cfg.ultramem_val_dim,
                 zero_init_out=zero_init_ultramem,
+                l2_keys=bool(getattr(cfg, "ultramem_l2_keys", True)),
+                key_dropout_p=float(getattr(cfg, "ultramem_key_dropout", 0.0)),
             )
             if has_ultramem
             else None
@@ -614,7 +680,13 @@ class MinotaurBackbone(nn.Module):
                     continue
                 if "ultramem" in name and "out_proj" in name:
                     continue
-                std = std_hidden * res_scale if ("out_proj" in name or "w_out" in name) else std_hidden
+                is_res_out = (
+                    name.endswith(".out_proj")
+                    or name.endswith(".w_out")
+                    or name.endswith(".out_proj.up")
+                    or name.endswith(".w_out.up")
+                )
+                std = std_hidden * res_scale if is_res_out else std_hidden
                 nn.init.normal_(mod.weight, mean=0.0, std=std)
                 if mod.bias is not None and "head_gate" not in name:
                     nn.init.zeros_(mod.bias)

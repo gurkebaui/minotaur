@@ -64,6 +64,29 @@ def _newton_schulz_5_impl(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     return X
 
 
+def _polar_express_5_impl(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Polar Express 5-Step Minimax Polar-Decomposition (Amsel et al. 2025)."""
+    coeffs = (
+        (8.28721201814563, -23.595886519098837, 17.300387312530933),
+        (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+        (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+        (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+        (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    )
+    X = G.bfloat16()
+    transposed = X.size(0) > X.size(1)
+    if transposed:
+        X = X.t()
+    X = X / (X.norm() * 1.02 + 1e-7)
+    for a, b, c in coeffs[:steps]:
+        A = X @ X.t()
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+    if transposed:
+        X = X.t()
+    return X
+
+
 _COMPILED_OPS: dict[str, object] = {}
 
 
@@ -101,6 +124,11 @@ def newton_schulz_5(G: torch.Tensor, steps: int = 5, use_compile: bool = False) 
     return fn(G, steps)
 
 
+def polar_express_5(G: torch.Tensor, steps: int = 5, use_compile: bool = False) -> torch.Tensor:
+    fn = _get_compiled_op("pe5", _polar_express_5_impl, use_compile and G.is_cuda)
+    return fn(G, steps)
+
+
 def _is_muon_candidate(name: str, param: nn.Parameter) -> bool:
     if param.ndim != 2:
         return False
@@ -129,7 +157,12 @@ class Muon8BitOptimizer:
         named_params: Iterable[tuple[str, nn.Parameter]],
         lr: float = 3e-4,
         muon_lr: float = 0.01,
-        weight_decay: float = 0.01,
+        weight_decay: float = 0.1,
+        muon_weight_decay: float = 0.1,
+        muon_use_polar_express: bool = True,
+        muon_cautious_wd: bool = True,
+        muon_fp32_momentum: bool = True,
+        ultramem_value_lr_mult: float = 8.0,
         pure_bf16_sr: bool = True,
         momentum: float = 0.95,
         block_size: int = 256,
@@ -141,6 +174,11 @@ class Muon8BitOptimizer:
         self.lr = lr
         self.muon_lr = muon_lr
         self.weight_decay = weight_decay
+        self.muon_weight_decay = muon_weight_decay
+        self.muon_use_polar_express = muon_use_polar_express
+        self.muon_cautious_wd = muon_cautious_wd
+        self.muon_fp32_momentum = muon_fp32_momentum
+        self.ultramem_value_lr_mult = ultramem_value_lr_mult
         self.pure_bf16_sr = pure_bf16_sr
         self.momentum = momentum
         self.block_size = block_size
@@ -161,13 +199,24 @@ class Muon8BitOptimizer:
                 else:
                     p.grad.zero_()
 
-    def _apply_update_to_param(self, p: nn.Parameter, update_fp32: torch.Tensor, eff_lr: float, wd: float) -> None:
+    def _apply_update_to_param(
+        self,
+        p: nn.Parameter,
+        update_fp32: torch.Tensor,
+        eff_lr: float,
+        wd: float,
+        cautious_wd: bool = False,
+    ) -> None:
         with torch.no_grad():
             chunk_elems = 4_000_000
             if p.numel() <= chunk_elems:
                 p_fp32 = p.data.float()
                 if wd > 0.0:
-                    p_fp32.mul_(1.0 - eff_lr * wd)
+                    if cautious_wd:
+                        mask = (update_fp32 * p_fp32) > 0
+                        p_fp32.sub_(p_fp32 * mask.to(p_fp32.dtype), alpha=eff_lr * wd)
+                    else:
+                        p_fp32.mul_(1.0 - eff_lr * wd)
                 p_fp32.add_(update_fp32, alpha=-eff_lr)
                 if self.pure_bf16_sr and p.dtype == torch.bfloat16:
                     p.data.copy_(fp32_to_bf16_sr(p_fp32, use_compile=self.use_compile))
@@ -180,15 +229,28 @@ class Muon8BitOptimizer:
             for start in range(0, p_flat.numel(), chunk_elems):
                 end = min(start + chunk_elems, p_flat.numel())
                 c_fp32 = p_flat[start:end].float()
+                u_c = u_flat[start:end]
                 if wd > 0.0:
-                    c_fp32.mul_(1.0 - eff_lr * wd)
-                c_fp32.add_(u_flat[start:end], alpha=-eff_lr)
+                    if cautious_wd:
+                        mask = (u_c * c_fp32) > 0
+                        c_fp32.sub_(c_fp32 * mask.to(c_fp32.dtype), alpha=eff_lr * wd)
+                    else:
+                        c_fp32.mul_(1.0 - eff_lr * wd)
+                c_fp32.add_(u_c, alpha=-eff_lr)
                 if self.pure_bf16_sr and p.dtype == torch.bfloat16:
                     p_flat[start:end].copy_(fp32_to_bf16_sr(c_fp32, use_compile=self.use_compile))
                 else:
                     p_flat[start:end].copy_(c_fp32.to(p.dtype))
 
-    def _step_adamw_8bit(self, p: nn.Parameter, grad: torch.Tensor, eff_lr: float, row_factor: bool = False) -> None:
+    def _step_adamw_8bit(
+        self,
+        p: nn.Parameter,
+        grad: torch.Tensor,
+        eff_lr: float,
+        row_factor: bool = False,
+        wd: float | None = None,
+    ) -> None:
+        eff_wd = self.weight_decay if wd is None else float(wd)
         pid = id(p)
         st = self.state.setdefault(pid, {"step": 0})
         st["step"] += 1
@@ -216,8 +278,8 @@ class Muon8BitOptimizer:
                         v_row.index_copy_(0, idx, vr_sub)
                         upd = (g_sub / (vr_sub.unsqueeze(1).sqrt() + eps)).clamp(-10.0, 10.0)
                         p_sub = p.data.index_select(0, idx).float()
-                        if self.weight_decay > 0.0:
-                            p_sub.mul_(1.0 - eff_lr * self.weight_decay)
+                        if eff_wd > 0.0:
+                            p_sub.mul_(1.0 - eff_lr * eff_wd)
                         p_sub.add_(upd, alpha=-eff_lr)
                         if self.pure_bf16_sr and p.dtype == torch.bfloat16:
                             p.data.index_copy_(0, idx, fp32_to_bf16_sr(p_sub, use_compile=self.use_compile))
@@ -237,8 +299,8 @@ class Muon8BitOptimizer:
                     v_row.index_copy_(0, idx, vr_sub)
                     upd = (g_sub / (vr_sub.unsqueeze(1).sqrt() + eps)).clamp(-10.0, 10.0)
                     p_sub = p.data.index_select(0, idx).float()
-                    if self.weight_decay > 0.0:
-                        p_sub.mul_(1.0 - eff_lr * self.weight_decay)
+                    if eff_wd > 0.0:
+                        p_sub.mul_(1.0 - eff_lr * eff_wd)
                     p_sub.add_(upd, alpha=-eff_lr)
                     if self.pure_bf16_sr and p.dtype == torch.bfloat16:
                         p.data.index_copy_(0, idx, fp32_to_bf16_sr(p_sub, use_compile=self.use_compile))
@@ -279,8 +341,8 @@ class Muon8BitOptimizer:
                     st["v_s"][b0:b1].copy_(vs)
                     upd_c = ((m_c / bc1) / ((v_c / bc2).sqrt() + eps)).clamp(-10.0, 10.0)
                     p_c = p_flat[e0:e1].float()
-                    if self.weight_decay > 0.0:
-                        p_c.mul_(1.0 - eff_lr * self.weight_decay)
+                    if eff_wd > 0.0:
+                        p_c.mul_(1.0 - eff_lr * eff_wd)
                     p_c.add_(upd_c, alpha=-eff_lr)
                     if self.pure_bf16_sr and p.dtype == torch.bfloat16:
                         p_flat[e0:e1].copy_(fp32_to_bf16_sr(p_c, use_compile=self.use_compile))
@@ -307,7 +369,7 @@ class Muon8BitOptimizer:
         m_hat = m / (1.0 - beta1**t)
         v_hat = v / (1.0 - beta2**t)
         upd = (m_hat / (v_hat.sqrt() + eps)).clamp(-10.0, 10.0)
-        self._apply_update_to_param(p, upd, eff_lr, self.weight_decay)
+        self._apply_update_to_param(p, upd, eff_lr, eff_wd)
 
     def step_single_param(self, p: nn.Parameter, grad: torch.Tensor, lr_scale: float = 1.0) -> None:
         name = self.param_to_name.get(id(p), "")
@@ -315,7 +377,13 @@ class Muon8BitOptimizer:
         group_mult = self.adapter_lr_mult if is_adapter else self.backbone_lr_scale
 
         if _is_ultramem_table(name, p) or (grad.is_sparse and name.endswith("values")):
-            self._step_adamw_8bit(p, grad, eff_lr=self.lr * self.backbone_lr_scale * lr_scale, row_factor=True)
+            self._step_adamw_8bit(
+                p,
+                grad,
+                eff_lr=self.lr * self.ultramem_value_lr_mult * self.backbone_lr_scale * lr_scale,
+                row_factor=True,
+                wd=0.0,
+            )
             return
         if not _is_muon_candidate(name, p):
             if is_adapter:
@@ -326,25 +394,39 @@ class Muon8BitOptimizer:
                 )
                 mup_mult = self.mup_width_scale if is_hidden_matrix else 1.0
                 eff_lr = self.lr * mup_mult * self.backbone_lr_scale * lr_scale
-            self._step_adamw_8bit(p, grad, eff_lr=eff_lr, row_factor=False)
+            wd = 0.0 if ("tok_emb" in name or "lm_head" in name or "ultramem" in name or p.ndim < 2) else self.weight_decay
+            self._step_adamw_8bit(p, grad, eff_lr=eff_lr, row_factor=False, wd=wd)
             return
 
         pid = id(p)
         st = self.state.setdefault(pid, {"step": 0})
         st["step"] += 1
         g = grad.to_dense().float() if grad.is_sparse else grad.float()
-        if "buf_q" not in st:
-            buf = torch.zeros_like(g)
+        if self.muon_fp32_momentum:
+            if "buf" not in st:
+                st["buf"] = torch.zeros_like(g)
+            buf = st["buf"]
+            buf.mul_(self.momentum).add_(g)
         else:
-            buf = dequantize_blockwise_int8(st["buf_q"], st["buf_s"], p.shape, torch.float32, use_compile=self.use_compile)
-
-        buf.mul_(self.momentum).add_(g)
-        st["buf_q"], st["buf_s"] = quantize_blockwise_int8(buf, self.block_size, use_compile=self.use_compile)
+            if "buf_q" not in st:
+                buf = torch.zeros_like(g)
+            else:
+                buf = dequantize_blockwise_int8(st["buf_q"], st["buf_s"], p.shape, torch.float32, use_compile=self.use_compile)
+            buf.mul_(self.momentum).add_(g)
+            st["buf_q"], st["buf_s"] = quantize_blockwise_int8(buf, self.block_size, use_compile=self.use_compile)
 
         nesterov = g + self.momentum * buf
-        ortho = newton_schulz_5(nesterov, steps=5, use_compile=self.use_compile).float()
-        aspect = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
-        self._apply_update_to_param(p, ortho * aspect, eff_lr=self.muon_lr * group_mult * lr_scale, wd=self.weight_decay)
+        ortho_fn = polar_express_5 if self.muon_use_polar_express else newton_schulz_5
+        ortho = ortho_fn(nesterov, steps=5, use_compile=self.use_compile).float()
+        # Spektrales muP ohne max(1.0)-Clamp: skaliert down-Matrizen korrekt herunter
+        aspect = (p.shape[0] / p.shape[1]) ** 0.5
+        self._apply_update_to_param(
+            p,
+            ortho * aspect,
+            eff_lr=self.muon_lr * group_mult * lr_scale,
+            wd=self.muon_weight_decay,
+            cautious_wd=self.muon_cautious_wd,
+        )
 
     def step(self, lr_scale: float = 1.0) -> None:
         self.global_step += 1
@@ -615,7 +697,7 @@ class ModelEMA:
         self.shadow: dict[str, torch.Tensor] = {}
         for name, p in model.named_parameters():
             if p.requires_grad:
-                if skip_ultramem and _is_ultramem_table(name, p):
+                if skip_ultramem and ("ultramem" in name):
                     continue
                 if offload_to_cpu:
                     self.shadow[name] = _copy_gpu_to_cpu_fp32_chunked(p)
@@ -688,6 +770,11 @@ def build_optimizer(model: nn.Module, cfg) -> tuple[object, LOMOFusedHookControl
         lr=cfg.lr,
         muon_lr=cfg.muon_lr,
         weight_decay=cfg.weight_decay,
+        muon_weight_decay=float(getattr(cfg, "muon_weight_decay", 0.1)),
+        muon_use_polar_express=bool(getattr(cfg, "muon_use_polar_express", True)),
+        muon_cautious_wd=bool(getattr(cfg, "muon_cautious_wd", True)),
+        muon_fp32_momentum=bool(getattr(cfg, "muon_fp32_momentum", True)),
+        ultramem_value_lr_mult=float(getattr(cfg, "ultramem_value_lr_mult", 8.0)),
         pure_bf16_sr=pure_sr,
         use_compile=cfg.hardware.use_compile,
         mup_width_scale=mup_scale,
