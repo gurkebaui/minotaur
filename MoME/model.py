@@ -153,7 +153,7 @@ class Transformer(nn.Module):
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         #self.pos_emb = nn.Embedding(cfg.max_seq_len, cfg.d_model) #depreciated
 
-        self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(3)])
+        self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(2)])
         self.conv_blocks = nn.ModuleList([ConvTransformerBlock(cfg) for _ in range(3)])
         self.moe = nn.ModuleList([MoME(cfg) for _ in range(3)])
         self.ln_f = RMSNorm(cfg)
@@ -172,6 +172,7 @@ class Transformer(nn.Module):
         
         for block in self.blocks:
             h = block(h)
+
         for block in self.conv_blocks:
             for _ in range(3):
                 h = block(h)

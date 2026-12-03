@@ -9,10 +9,10 @@ class ModelConfig:
     vocab_size: int = 50257
     d_model: int = 128
     n_heads: int = 8
-    n_layers: int = 6
+    n_layers: int = 8
     max_seq_len: int = 64
     seq_len: int = 64
-    model_name: str = "ludcy_small"
+    model_name: str = "me"
     rope_base: float = 10000.0
     rms_norm_eps: float = 1e-5
     conv_kernel_size: int = 7
@@ -26,7 +26,7 @@ class ModelConfig:
     batch_size: int = 32
     learning_rate: float = 1e-3
     epochs: int = 3
-    max_steps: int = 10000
+    max_steps: int = 500
     warmup_steps: int = 200
     max_lr: float = 1e-1
     min_lr: float = 1e-5
@@ -42,7 +42,7 @@ class ModelConfig:
     temperature: float = 0.8
     top_k: int = 50
     top_p: float = 0.9
-    checkpoint_path: str = "checkpoints/ludcy_small_2026-11-23_16-21.pth"
+    checkpoint_path: str = "checkpoints/mome_2026-12-03_14-19.pth"
 
 
 @dataclass
