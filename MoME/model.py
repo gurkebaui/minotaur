@@ -209,11 +209,10 @@ class MoME(nn.Module):
         self.n_experts = n_experts if n_experts is not None else getattr(cfg, "n_experts", 8)
         self.top_k = min(top_k if top_k is not None else getattr(cfg, "moe_top_k", 2), self.n_experts)
 
-        # Sparse/lokale Attention über ConvBlock (kausales Fenster der Größe kernel_size)
+        
         self.ln_attn = RMSNorm(cfg)
         self.attn = ConvBlock(cfg)
 
-        # DeepSeek-V3-inspiriertes MoE: Router + Top-K Routed Experts + Shared Expert
         self.ln_moe = RMSNorm(cfg)
         self.router = nn.Linear(cfg.d_model, self.n_experts, bias=False)
         self.experts = nn.ModuleList([SwiGLU_FFNS(cfg.d_model) for _ in range(self.n_experts)])
