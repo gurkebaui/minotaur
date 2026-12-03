@@ -154,12 +154,9 @@ class Transformer(nn.Module):
         #self.pos_emb = nn.Embedding(cfg.max_seq_len, cfg.d_model) #depreciated
 
         self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(3)])
+        self.conv_blocks = nn.ModuleList([ConvTransformerBlock(cfg) for _ in range(3)])
         self.moe = nn.ModuleList([MoME(cfg) for _ in range(3)])
-        self.convB = ConvBlock(cfg)
         self.ln_f = RMSNorm(cfg)
-        self.ln_f1 = RMSNorm(cfg)
-        self.ln_f2 = RMSNorm(cfg)
-        self.swiglu = SwiGLU_FFNS(cfg.d_model)
 
 
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
@@ -175,11 +172,9 @@ class Transformer(nn.Module):
         
         for block in self.blocks:
             h = block(h)
-        i=0
-        while i < 3: # Loops with conv attn and swiglu blocks
-            h = h + self.convB(self.ln_f1(h))
-            h = h + self.swiglu(self.ln_f2(h))
-            i +=1
+        for block in self.conv_blocks:
+            for _ in range(3):
+                h = block(h)
 
         for block in self.moe:
             h = block(h)
@@ -198,6 +193,20 @@ class TransformerBlock(nn.Module):
 
     def forward(self, x):
         x = x + self.attn(self.ln1(x))
+        x = x + self.ffn(self.ln2(x))
+        return x
+
+
+class ConvTransformerBlock(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.ln1 = RMSNorm(cfg)
+        self.conv = ConvBlock(cfg)
+        self.ln2 = RMSNorm(cfg)
+        self.ffn = SwiGLU_FFNS(cfg.d_model)
+
+    def forward(self, x):
+        x = x + self.conv(self.ln1(x))
         x = x + self.ffn(self.ln2(x))
         return x
 
