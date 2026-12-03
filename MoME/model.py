@@ -221,12 +221,12 @@ class MoME(nn.Module):
 
         
         self.ln_attn = RMSNorm(cfg)
-        self.attn = ConvBlock(cfg)
+        self.attn = CSA(cfg)
 
         self.ln_moe = RMSNorm(cfg)
         self.router = nn.Linear(cfg.d_model, self.n_experts, bias=False)
-        self.experts = nn.ModuleList([SwiGLU_FFNS(cfg.d_model) for _ in range(self.n_experts)])
-        self.shared_expert = SwiGLU_FFNS(cfg.d_model)
+        self.experts = nn.ModuleList([SwiGLU_FFN(cfg.d_model) for _ in range(self.n_experts)])
+        self.shared_expert = SwiGLU_FFN(cfg.d_model)
 
     def forward(self, x):
         

@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from torch.optim import Muon, AdamW
 import torch.optim as optim
-from Transformer.model import Transformer
+from MoME.model import Transformer
 from data import CustomDataset
 from eval_data import EvalDataset
 from torch.utils.data import Dataset, DataLoader
