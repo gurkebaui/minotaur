@@ -10,7 +10,7 @@ import torch.nn.functional as F
 import torch
 import torch.nn as nn
 import math
-from config import ModelConfig 
+from config import ModelConfig, LeJEPAConfig
 
 
 
@@ -115,12 +115,7 @@ class SwiGLU_FFN(nn.Module):
 
 
         
-class LeJEPA(nn.Module):
-    def __init__(self, cfg):
-        super().__init__()
-        
-    def forward(self, x):
-        pass
+
 
 
 class SIGReg(nn.Module):
@@ -165,23 +160,32 @@ class LeJEPA(nn.Module):
         super().__init__()
         hidden_dim = hidden_dim or (4 * d_model)
         self.lambd = lambd
+        # Entkoppelt den Loss-Raum (N(0, I)) vom Residual-Stream / Weight-Tying
+        self.projector = nn.Linear(d_model, d_model)
         self.predictor = nn.Sequential(
             nn.Linear(d_model, hidden_dim, bias=False),
             nn.SiLU(),
             nn.Linear(hidden_dim, d_model, bias=False),
         )
         self.sigreg = SIGReg(num_slices=num_slices)
+        self.last_pred_loss = 0.0
+        self.last_sigreg_loss = 0.0
 
     def forward(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if z.shape[1] < 2:
+            self.last_pred_loss = 0.0
+            self.last_sigreg_loss = 0.0
             return z, z.new_zeros(())
 
-        # Kausale 1-Step-Vorhersage im Latent Space: z_t -> z_{t+1}
-        pred = self.predictor(z[:, :-1, :])
-        target = z[:, 1:, :]
+        # Kausale 1-Step-Vorhersage im projektierten Latent Space: u_t -> u_{t+1}
+        u = self.projector(z)
+        pred = self.predictor(u[:, :-1, :])
+        target = u[:, 1:, :]
 
         pred_loss = F.mse_loss(pred, target)
-        sigreg_loss = self.sigreg(z)
+        sigreg_loss = self.sigreg(u)
+        self.last_pred_loss = pred_loss.item()
+        self.last_sigreg_loss = sigreg_loss.item()
         jepa_loss = (1.0 - self.lambd) * pred_loss + self.lambd * sigreg_loss
         return z, jepa_loss
 
@@ -189,11 +193,16 @@ class LeJEPA(nn.Module):
 class JEPA_block(nn.Module):
     """CSA-Block gefolgt von LeJEPA (Embedding -> CSA -> LeJEPA -> restliche Blöcke)."""
 
-    def __init__(self, cfg, lambd: float = 0.05, num_slices: int = 256):
+    def __init__(self, cfg):
         super().__init__()
         self.ln1 = RMSNorm(cfg)
         self.attn = CSA(cfg)
-        self.jepa = LeJEPA(cfg.d_model, lambd=lambd, num_slices=num_slices)
+        self.jepa = LeJEPA(
+            d_model=cfg.d_model,
+            hidden_dim=getattr(cfg, "jepa_predictor_hidden_dim", None),
+            lambd=getattr(cfg, "jepa_lambd", 0.05),
+            num_slices=getattr(cfg, "jepa_num_slices", 256),
+        )
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = x + self.attn(self.ln1(x))
@@ -226,7 +235,7 @@ class Transformer(nn.Module):
 
         self.jepa_block = JEPA_block(cfg)
         self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layers)])
-        self.convB = ConvBlock(cfg)
+        #self.convB = ConvBlock(cfg)
         self.ln_f = RMSNorm(cfg)
 
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
@@ -267,7 +276,7 @@ class TransformerBlock(nn.Module):
 
 if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    cfg = ModelConfig()
+    cfg = LeJEPAConfig()
     t = Transformer(cfg).to(device)
     
     x = torch.randint(0,128, (4, 16), device=device)

@@ -20,33 +20,36 @@ from datetime import datetime
 import math
 
 
-def get_lr(step, cfg):
-    max_iters = cfg.max_steps
-    warmup_iters = cfg.warmup_steps
-    learning_rate = cfg.max_lr
-    if step < warmup_iters:
-        return learning_rate * (step + 1) / warmup_iters
+def get_lr_scale(step: int, total_steps: int, warmup_steps: int, min_ratio: float = 0.1) -> float:
+    if step < warmup_steps:
+        return (step + 1) / max(1, warmup_steps)
+    if step >= total_steps:
+        return min_ratio
 
-    if step > max_iters:
-        return cfg.min_lr
-
-    decay_ratio = (step - warmup_iters) / (max_iters - warmup_iters)
-    assert 0 <= decay_ratio <= 1
+    decay_ratio = (step - warmup_steps) / max(1, total_steps - warmup_steps)
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
-    return cfg.min_lr + coeff * (learning_rate - cfg.min_lr)
+    return min_ratio + coeff * (1.0 - min_ratio)
 
 class Trainer(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        seed = getattr(cfg, "seed", 42)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
         self.eval_dataset = EvalDataset(cfg)
         self.dataset = CustomDataset(cfg)
         self.model = Transformer(cfg).to(self.device)
         self.criterion = nn.CrossEntropyLoss()
         #self.optimizer = optim.Adam(self.model.parameters(),lr=cfg.learning_rate)
         self.vocab_size = len(self.dataset.tokenizer)
-        self.dataloader = DataLoader(self.dataset, batch_size=cfg.batch_size, shuffle=True)
+        gen = torch.Generator().manual_seed(seed)
+        self.dataloader = DataLoader(
+            self.dataset, batch_size=cfg.batch_size, shuffle=True, generator=gen
+        )
         self.eval_dataloader = DataLoader(self.eval_dataset, batch_size=cfg.batch_size, shuffle=False)
         self.epochs = cfg.epochs
 
@@ -78,48 +81,48 @@ class Trainer(nn.Module):
 
         #self.fixed_seq = self.data()
 
-        print(f"Starte Training auf {self.device}...")
+        total_params = sum(p.numel() for p in self.model.parameters())
+        print(f"Starte Training auf {self.device} ({total_params:,} Parameter)...")
         self.model.train()
 
     def train(self):
         global_step = 0
+        total_steps = self.epochs * len(self.dataloader)
         for epoch in range(self.epochs):
+            epoch_losses = []
             for batch_x, batch_y in self.dataloader:
                 batch_x = batch_x.to(self.device)
                 batch_y = batch_y.to(self.device)
 
-
-                lr = get_lr(global_step, self.cfg)
-                '''
-                for param_group in self.optimizer.param_groups: # bzw. adamw_opt / muon_opt
-                    param_group['lr'] = lr
-                '''
-                for param_group in self.adamw_opt.param_groups: # bzw. adamw_opt / muon_opt
-                                    param_group['lr'] = lr
-
-                for param_group in self.muon_opt.param_groups: # bzw. adamw_opt / muon_opt
-                                    param_group['lr'] = lr
+                scale = get_lr_scale(global_step, total_steps, self.cfg.warmup_steps)
+                muon_lr = self.cfg.muon_lr * scale
+                adamw_lr = self.cfg.adamw_lr * scale
+                for param_group in self.adamw_opt.param_groups:
+                    param_group['lr'] = adamw_lr
+                for param_group in self.muon_opt.param_groups:
+                    param_group['lr'] = muon_lr
 
                 self.muon_opt.zero_grad()
                 self.adamw_opt.zero_grad()
-                #self.optimizer.zero_grad()
-
-                #print(f"Min tokenid {batch_x.min().item()} max id {batch_x.max().item()}")
-                
 
                 logits = self.model(batch_x)
 
                 loss = self.criterion(logits.view(-1, self.vocab_size), batch_y.reshape(-1))
 
                 loss.backward()
-                #self.optimizer.step()
 
                 self.muon_opt.step()
                 self.adamw_opt.step()
                 global_step += 1
+                epoch_losses.append(loss.item())
 
-            if(epoch +1) % 1 == 0:
-                print(f"Epoch {epoch+1:3d}/3 | Loss {loss.item():.4f} {datetime.now().strftime('%H:%M:%S')} at lr: {lr:.3f}")
+            if (epoch + 1) % 1 == 0:
+                print(
+                    f"Epoch {epoch+1:3d}/{self.epochs} | "
+                    f"CE {statistics.fmean(epoch_losses):.4f} | "
+                    f"{datetime.now().strftime('%H:%M:%S')} | "
+                    f"lr(muon={muon_lr:.2e}, adamw={adamw_lr:.2e})"
+                )
         
         print(f"\nFinished Training! at {datetime.now().strftime('%Y-%m-%d_%H:%M:%S')} in {global_step} Steps")
         print("saving...")

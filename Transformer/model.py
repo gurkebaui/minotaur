@@ -154,7 +154,7 @@ class Transformer(nn.Module):
         for block in self.blocks:
             h = block(h)
 
-        h = self.convB(h)  
+        #h = self.convB(h)  
         h = self.ln_f(h)
 
         logits = self.lm_head(h)

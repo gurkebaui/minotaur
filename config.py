@@ -9,7 +9,7 @@ class ModelConfig:
     vocab_size: int = 50257
     d_model: int = 128
     n_heads: int = 8
-    n_layers: int = 8
+    n_layers: int = 11
     max_seq_len: int = 64
     seq_len: int = 64
     model_name: str = "me"
@@ -20,7 +20,7 @@ class ModelConfig:
     # Daten & Tokenizer
     dataset_name: str = "roneneldan/TinyStories"
     tokenizer_name: str = "gpt2"
-    max_samples: int = 100000
+    max_samples: int = 10000
 
     # Training & Optimizer
     batch_size: int = 32
@@ -197,3 +197,21 @@ class KittenConfig(ModelConfig):
             self.moe_expert_dim = ((raw + 31) // 32) * 32
         if self.moe_shared_dim is None:
             self.moe_shared_dim = self.moe_expert_dim
+
+
+@dataclass
+class LeJEPAConfig(ModelConfig):
+    """Konfiguration für den Transformer mit frühem LeJEPA-Block (CSA + LeJEPA)."""
+
+    model_name: str = "lejepa_transformer"
+    seed: int = 42
+
+    # LeJEPA-Hyperparameter
+    jepa_lambd: float = 0.05
+    jepa_loss_weight: float = 0.1
+    jepa_num_slices: int = 256
+    jepa_predictor_hidden_dim: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.jepa_predictor_hidden_dim is None:
+            self.jepa_predictor_hidden_dim = 4 * self.d_model
