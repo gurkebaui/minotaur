@@ -20,7 +20,7 @@ class ModelConfig:
     # Daten & Tokenizer
     dataset_name: str = "roneneldan/TinyStories"
     tokenizer_name: str = "gpt2"
-    max_samples: int = 10000
+    max_samples: int = 100000
 
     # Training & Optimizer
     batch_size: int = 32
